@@ -110,11 +110,9 @@ Panel {
     if (calendarService) calendarService.setReminderMinutes(root.reminderMinutes, root.timeFormat)
     refresh(!!(calendarService && calendarService.status !== "ready"))
     root.controller.show()
-    Qt.callLater(function() { if (root.opened) setCenterHoverRevealSuppressed(true) })
   }
 
   function close() {
-    setCenterHoverRevealSuppressed(false)
     root.controller.hide()
   }
 
@@ -130,21 +128,6 @@ Panel {
     if (root.bar && typeof root.bar.switchPanelFrom === "function")
       return root.bar.switchPanelFrom(root.barIdentity, direction)
     return false
-  }
-
-  function setCenterHoverRevealSuppressed(value) {
-    if (!root.bar) return
-    // Omarchy >= 4.0.3 exposes the flag read-only on the plugin bar API and
-    // provides a setter instead. Never let this abort close(): a throw here
-    // would leave the panel open and holding keyboard focus.
-    try {
-      if (typeof root.bar.setCenterHoverRevealSuppressed === "function")
-        root.bar.setCenterHoverRevealSuppressed(value)
-      else if ("centerHoverRevealSuppressed" in root.bar)
-        root.bar.centerHoverRevealSuppressed = value
-    } catch (e) {
-      console.warn("sirwizardlizard.calendar: centerHoverRevealSuppressed not writable:", e)
-    }
   }
 
   function persistSettings(values) {

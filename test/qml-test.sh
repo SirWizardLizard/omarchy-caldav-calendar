@@ -47,11 +47,17 @@ if ! grep -q "id: setupTimeout" "$ROOT/Service.qml"; then
 fi
 echo "ok - setup has a timeout"
 
-if ! grep -q 'root.bar.setCenterHoverRevealSuppressed(' "$ROOT/Panel.qml"; then
-  echo "not ok - panel must use the bar API setter for centerHoverRevealSuppressed (read-only on Omarchy 4.0.3+)"
+if grep -q 'CenterHoverRevealSuppressed' "$ROOT/Panel.qml"; then
+  echo "not ok - Omarchy 4.6 removed the center hover reveal flag from the plugin bar API"
   exit 1
 fi
-echo "ok - panel uses the bar API setter for the center hover reveal flag"
+echo "ok - panel does not use the removed center hover reveal flag"
+
+if grep -nE '(^|[^A-Za-z0-9_.])Color\.' "$ROOT/Panel.qml"; then
+  echo "not ok - use Commons.Color: unqualified Color is undefined in plugin panels on Omarchy 4.6"
+  exit 1
+fi
+echo "ok - panel reads theme colors through Commons.Color"
 
 python3 - "$ROOT/Panel.qml" <<'PY'
 import re
