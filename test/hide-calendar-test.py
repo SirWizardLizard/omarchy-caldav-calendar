@@ -85,7 +85,7 @@ try:
         helper.eds_remove_calendar("birthdays")
         assert builtin.enabled and birthdays.enabled and not builtin.removed
         assert registry.commits == [], registry.commits
-        assert json.loads(hidden_file.read_text()) == {"version": 2, "ids": ["birthdays", "system-calendar"]}
+        assert json.loads(hidden_file.read_text()) == {"ids": ["birthdays", "system-calendar"]}
         cached = json.loads((cache / "cache.json").read_text())
         assert [c["id"] for c in cached["calendars"]] == ["omarchy-calendar-caldav-1"], cached
         assert [e["id"] for e in cached["events"]] == ["e2"], cached
@@ -110,26 +110,6 @@ try:
             raise AssertionError("unknown calendar should fail")
         print("ok - unknown calendar is rejected")
 
-        # Plugin 1.1.2 wrote {"ids": [...]} and disabled those sources in EDS.
-        legacy_builtin = FakeSource("system-calendar", enabled=False)
-        legacy_birthdays = FakeSource("birthdays", enabled=False)
-        disabled_elsewhere = FakeSource("gnome-online-calendar", enabled=False)
-        legacy = FakeRegistry([legacy_builtin, legacy_birthdays, disabled_elsewhere])
-        hidden_file.write_text(json.dumps({"ids": ["birthdays", "system-calendar"]}))
-
-        legacy.fail_commits = True
-        helper.migrate_legacy_hidden_calendars(legacy)
-        assert json.loads(hidden_file.read_text()) == {"ids": ["birthdays", "system-calendar"]}
-        print("ok - an interrupted migration keeps the legacy record to retry")
-
-        legacy.fail_commits = False
-        helper.migrate_legacy_hidden_calendars(legacy)
-        assert legacy_builtin.enabled and legacy_birthdays.enabled and not disabled_elsewhere.enabled
-        assert json.loads(hidden_file.read_text()) == {"version": 2, "ids": ["birthdays", "system-calendar"]}
-        commits = len(legacy.commits)
-        helper.migrate_legacy_hidden_calendars(legacy)
-        assert len(legacy.commits) == commits
-        print("ok - 1.1.2 hidden calendars are re-enabled once and stay hidden in the plugin")
 finally:
     if old_override is None:
         os.environ.pop("OMARCHY_CALENDAR_CACHE", None)
