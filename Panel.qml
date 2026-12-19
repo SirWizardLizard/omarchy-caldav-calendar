@@ -2264,11 +2264,23 @@ Panel {
           }
         }
 
-        Button {
+        Row {
           visible: !root.showingSetup
-          text: "Add calendar"
-          bordered: true
-          onClicked: root.startSetup()
+          spacing: Style.space(8)
+
+          Button {
+            text: "Add calendar"
+            bordered: true
+            onClicked: root.startSetup()
+          }
+
+          Button {
+            readonly property int hiddenCount: calendarService ? calendarService.hiddenCalendarCount : 0
+            visible: hiddenCount > 0
+            text: hiddenCount === 1 ? "Show 1 hidden calendar" : "Show " + hiddenCount + " hidden calendars"
+            bordered: true
+            onClicked: if (calendarService) calendarService.restoreHiddenCalendars()
+          }
         }
 
         Column {
@@ -2451,6 +2463,8 @@ Panel {
     readonly property string currentName: Model.calendarDisplayName(calendar, root.draftCalendarNames)
     readonly property string currentColor: Model.calendarDisplayColor(calendar, root.draftCalendarColors, calendarIndex)
     readonly property bool removable: Model.canRemoveCalendar(calendar)
+    readonly property bool hideable: Model.canHideCalendar(calendar)
+    readonly property bool hasAction: removable || hideable
 
     Rectangle {
       width: Style.space(22)
@@ -2523,15 +2537,16 @@ Panel {
       font.pixelSize: Style.font.caption
     }
     Item {
-      width: Math.max(Style.space(8), parent.width - Style.space(222) - sourceText.implicitWidth - (settingsCalendarRow.removable ? removeCalendarButton.implicitWidth : 0) - parent.spacing * (settingsCalendarRow.removable ? 4 : 3))
+      width: Math.max(Style.space(8), parent.width - Style.space(222) - sourceText.implicitWidth - (settingsCalendarRow.hasAction ? removeCalendarButton.implicitWidth : 0) - parent.spacing * (settingsCalendarRow.hasAction ? 4 : 3))
       height: 1
     }
     Button {
       id: removeCalendarButton
-      visible: settingsCalendarRow.removable
+      visible: settingsCalendarRow.hasAction
       enabled: !calendarService || !calendarService.pendingRemoveId
       anchors.verticalCenter: parent.verticalCenter
-      text: calendarService && calendarService.pendingRemoveId === settingsCalendarRow.calendarId ? "Removing" : "Remove"
+      readonly property bool pending: !!calendarService && calendarService.pendingRemoveId === settingsCalendarRow.calendarId
+      text: settingsCalendarRow.removable ? (pending ? "Removing" : "Remove") : (pending ? "Hiding" : "Hide")
       bordered: true
       onClicked: {
         if (root.draftDefaultCalendarId === settingsCalendarRow.calendarId) root.draftDefaultCalendarId = ""

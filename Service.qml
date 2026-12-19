@@ -37,6 +37,7 @@ Item {
   property var suppressedDeletes: []
   property string pendingRemoveId: ""
   property string removeError: ""
+  property int hiddenCalendarCount: 0
   property int reminderMinutes: 10
   property string reminderTimeFormat: "12h"
   property var firedReminders: ({})
@@ -284,7 +285,10 @@ Item {
     if (ignoreCache || mutationBusy()) return
     if (cacheProc.token !== root.cacheToken) return
     var payload = Model.parseHelperResponse(text)
-    if (exitCode === 0 && payload.ok) applyCache(payload, false)
+    if (exitCode === 0 && payload.ok) {
+      hiddenCalendarCount = payload.hiddenCalendarCount
+      applyCache(payload, false)
+    }
   }
 
   function finishSnapshot(text, exitCode) {
@@ -758,6 +762,14 @@ Item {
     removeProc.running = true
   }
 
+  function restoreHiddenCalendars() {
+    if (restoreHiddenProc.running || removeProc.running) return
+    removeError = ""
+    discardInFlightSnapshot()
+    restoreHiddenProc.command = [helperPath(), "restore-hidden-calendars", "--provider", provider]
+    restoreHiddenProc.running = true
+  }
+
   function setReminderMinutes(minutes, timeFormat) {
     reminderMinutes = Model.normalizedReminderMinutes(minutes)
     if (timeFormat) reminderTimeFormat = String(timeFormat) === "24h" ? "24h" : "12h"
@@ -990,6 +1002,24 @@ Item {
       var payload = Model.parseOperationResponse(root.helperText(removeOut.text, removeErr.text))
       root.removeError = root.failMessage(payload, "Could not remove calendar.")
       root.pendingRemoveId = ""
+      root.status = "error"
+      root.errorMessage = root.removeError
+    }
+  }
+
+  Process {
+    id: restoreHiddenProc
+    running: false
+    stdout: StdioCollector { id: restoreHiddenOut; waitForEnd: true }
+    stderr: StdioCollector { id: restoreHiddenErr; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        root.hiddenCalendarCount = 0
+        root.startLiveSync(false)
+        return
+      }
+      var payload = Model.parseOperationResponse(root.helperText(restoreHiddenOut.text, restoreHiddenErr.text))
+      root.removeError = root.failMessage(payload, "Could not show hidden calendars.")
       root.status = "error"
       root.errorMessage = root.removeError
     }
