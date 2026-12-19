@@ -4,7 +4,7 @@ set -euo pipefail
 
 PLUGIN_ID="sirwizardlizard.calendar"
 REPO_URL="https://github.com/SirWizardLizard/omarchy-caldav-calendar"
-MARKETPLACE="HANCORE-linux/omarchy-plugin-marketplace"
+MARKETPLACE="omacom/omarchy-plugin-marketplace"
 SHA="$(git rev-parse HEAD)"
 VERSION="$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"])')"
 
@@ -41,7 +41,11 @@ EOF
 )"
 
 if [[ -n "${MARKETPLACE_TOKEN:-}" ]]; then
-  existing="$(GH_TOKEN="${MARKETPLACE_TOKEN}" gh issue list --repo "${MARKETPLACE}" --state open --search "in:title ${title}" --json number,title --jq '.[0].number // empty')"
+  # Match the exact title on a plain listing: issue search lags behind new
+  # issues and treats the brackets in the title as syntax, which filed a
+  # duplicate verify issue for every release.
+  existing="$(GH_TOKEN="${MARKETPLACE_TOKEN}" gh issue list --repo "${MARKETPLACE}" --state open --author "@me" --limit 200 --json number,title \
+    | jq -r --arg title "${title}" 'map(select(.title == $title)) | .[0].number // empty')"
   if [[ -n "${existing}" ]]; then
     GH_TOKEN="${MARKETPLACE_TOKEN}" gh issue edit "${existing}" --repo "${MARKETPLACE}" --body "${body}"
     echo "Updated ${MARKETPLACE}#${existing} for ${VERSION} ${SHA}"
