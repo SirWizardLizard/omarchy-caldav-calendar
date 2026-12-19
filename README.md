@@ -14,7 +14,7 @@ iCloud, Nextcloud, Fastmail — same two-way sync. Month, week, and day views, m
 omarchy plugin add https://github.com/SirWizardLizard/omarchy-caldav-calendar --enable
 ```
 
-This replaces the built-in clock. Shortcuts stay put. If Omarchy leaves the center pin on `omarchy.clock`, the plugin retargets that pin to itself on first run. It does not change a custom or empty pin.
+This replaces the built-in clock. Shortcuts stay put. On Omarchy before 4.6, if the center pin (`bar.centerAnchor`) is still `omarchy.clock`, the plugin retargets it to itself on first run. It does not change a custom or empty pin. Omarchy 4.6 has no center pin, so there is nothing to change.
 
 The plugin needs Evolution Data Server. If it is not installed, the clock opens a prompt with **Click to install** (opens a terminal for `omarchy pkg add evolution-data-server`) and **SOURCE** (the Arch package page). You do not have to run that command yourself.
 
@@ -49,7 +49,7 @@ Do not use your Apple ID password. Apple requires an app-specific password.
 
 5. **Add CalDAV source**, then **Sync** if events are not there yet
 
-Remove a calendar later from settings.
+Remove a calendar later from settings. Calendars the plugin did not add, such as Evolution's built-in Personal and Birthdays & Anniversaries, get **Hide** instead: the plugin turns them off in Evolution rather than deleting them, and **Show hidden calendars** turns them back on.
 
 ## Other CalDAV
 

@@ -52,7 +52,7 @@ MAX_CALENDARS = 200
 MAX_FIRED = 2000
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
-PRIVATE_CACHE_FILES = ("cache.json", "cache.lock", "cache.dirty.json", "reminders.json", "sync.log")
+PRIVATE_CACHE_FILES = ("cache.json", "cache.lock", "cache.dirty.json", "reminders.json", "sync.log", "hidden.json")
 
 
 class CaldavResponseTooLarge(ValueError):
@@ -3406,6 +3406,7 @@ def cached_snapshot(start: datetime, end: datetime, provider: str) -> dict:
         "cached": True,
         "cachedAt": cache.get("cachedAt") or "",
         "range": {"start": iso(start), "end": iso(end)},
+        "hiddenCalendarCount": len(read_hidden_calendar_ids()),
     }
 
 
@@ -3575,15 +3576,73 @@ def eds_create_local_calendar(display_name: str) -> dict:
     return {"ok": True, "provider": "evolution-data-server", "calendar": created}
 
 
+def hidden_calendars_file() -> Path:
+    return cache_dir() / "hidden.json"
+
+
+def read_hidden_calendar_ids() -> list[str]:
+    try:
+        data = json.loads(hidden_calendars_file().read_text())
+    except (OSError, ValueError):
+        return []
+    ids = data.get("ids") if isinstance(data, dict) else None
+    return [str(item) for item in ids if isinstance(item, str) and item] if isinstance(ids, list) else []
+
+
+def write_hidden_calendar_ids(ids: list[str]) -> None:
+    unique = sorted({str(item) for item in ids if item})
+    atomic_write_text(hidden_calendars_file(), json.dumps({"ids": unique}) + "\n")
+
+
+def eds_hide_calendar(registry, modules: EdsModules, source) -> dict:
+    # Sources the plugin did not create (Evolution's built-in "Personal" and
+    # "Birthdays & Anniversaries", or calendars another app set up) are never
+    # deleted: EDS refuses to remove built-ins, and deleting another app's
+    # source is not ours to do. Disabling hides it here and in Evolution, and
+    # hidden.json remembers what we hid so restore touches only those.
+    if not source.has_extension(modules.EDataServer.SOURCE_EXTENSION_CALENDAR):
+        raise ValueError("Calendar not found.")
+    calendar_id = source.get_uid()
+    source.set_enabled(False)
+    if not registry.commit_source_sync(source, None):
+        raise ValueError("Unable to hide this calendar.")
+    write_hidden_calendar_ids(read_hidden_calendar_ids() + [calendar_id])
+    remove_calendar_from_cache(calendar_id)
+    return {"ok": True, "provider": "evolution-data-server", "calendarId": calendar_id, "hidden": True}
+
+
+def eds_restore_hidden_calendars() -> dict:
+    ids = read_hidden_calendar_ids()
+    if not ids:
+        return {"ok": True, "provider": "evolution-data-server", "restored": []}
+    modules = load_eds_modules()
+    registry = modules.EDataServer.SourceRegistry.new_sync(None)
+    restored = []
+    remaining = []
+    for calendar_id in ids:
+        source = registry.ref_source(calendar_id)
+        if source is None:
+            continue
+        source.set_enabled(True)
+        if registry.commit_source_sync(source, None):
+            restored.append(calendar_id)
+        else:
+            remaining.append(calendar_id)
+    write_hidden_calendar_ids(remaining)
+    return {"ok": not remaining, "provider": "evolution-data-server", "restored": restored}
+
+
 def eds_remove_calendar(calendar_id: str) -> dict:
     calendar_id = str(calendar_id or "").strip()
-    if not is_omarchy_source_uid(calendar_id):
+    if not calendar_id:
         raise ValueError("Calendar not found.")
     modules = load_eds_modules()
     registry = modules.EDataServer.SourceRegistry.new_sync(None)
     source = registry.ref_source(calendar_id)
     if source is None:
         raise ValueError("Calendar not found.")
+    if not is_omarchy_source_uid(calendar_id):
+        return eds_hide_calendar(registry, modules, source)
     removed = False
     if hasattr(source, "remove_sync"):
         try:
@@ -3615,7 +3674,7 @@ def remove_cache_event(event_id: str) -> None:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Return normalized calendar data as JSON")
-    parser.add_argument("operation", choices=["snapshot", "list-calendars", "create-event", "update-event", "delete-event", "setup-caldav", "setup-webcal", "create-local-calendar", "update-calendars", "remove-calendar", "reminders-state", "reminders-save", "ensure-center-anchor", "eds-status"])
+    parser.add_argument("operation", choices=["snapshot", "list-calendars", "create-event", "update-event", "delete-event", "setup-caldav", "setup-webcal", "create-local-calendar", "update-calendars", "remove-calendar", "restore-hidden-calendars", "reminders-state", "reminders-save", "ensure-center-anchor", "eds-status"])
     parser.add_argument("--provider", default=os.environ.get("OMARCHY_CALENDAR_PROVIDER", "mock"))
     parser.add_argument("--from", dest="start", default=iso(datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)))
     parser.add_argument("--to", dest="end", default=iso(datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=31)))
@@ -3684,6 +3743,10 @@ def main(argv: list[str]) -> int:
             if args.provider not in ("eds", "evolution-data-server"):
                 raise ValueError("create-local-calendar currently requires the evolution-data-server provider.")
             return emit_json(eds_create_local_calendar(args.title))
+        if args.operation == "restore-hidden-calendars":
+            if args.provider not in ("eds", "evolution-data-server"):
+                raise ValueError("restore-hidden-calendars currently requires the evolution-data-server provider.")
+            return emit_json(eds_restore_hidden_calendars())
         if args.operation == "remove-calendar":
             if not args.calendar_id:
                 raise ValueError("remove-calendar requires --calendar-id.")

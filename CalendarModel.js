@@ -539,10 +539,11 @@ function parseHelperResponse(text) {
       provider: String(parsed.provider || ''),
       calendars: Array.isArray(parsed.calendars) ? parsed.calendars : [],
       events: normalizeEvents(parsed.events),
+      hiddenCalendarCount: Math.max(0, parseInt(parsed.hiddenCalendarCount, 10) || 0),
       error: parsed.error || null
     }
   } catch (error) {
-    return { ok: false, provider: '', calendars: [], events: [], error: { code: 'invalid-json', message: String(error) } }
+    return { ok: false, provider: '', calendars: [], events: [], hiddenCalendarCount: 0, error: { code: 'invalid-json', message: String(error) } }
   }
 }
 
@@ -654,6 +655,13 @@ function contrastingForeground(color, fillStrength, lightText, darkText) {
 
 function canRemoveCalendar(calendar) {
   return String(calendar && calendar.id || '').indexOf('omarchy-calendar-') === 0
+}
+
+// Calendars the plugin did not create (Evolution's built-ins, other apps')
+// are hidden by disabling them in EDS, never deleted.
+function canHideCalendar(calendar) {
+  var id = String(calendar && calendar.id || '')
+  return id !== '' && !canRemoveCalendar(calendar)
 }
 
 function dateTimeIso(dayKey, timeText) {
@@ -1053,6 +1061,7 @@ if (typeof module !== 'undefined') module.exports = {
   calendarDisplayColor,
   calendarDisplayName,
   canRemoveCalendar,
+  canHideCalendar,
   colorLuminance,
   colorsMatch,
   contrastingForeground,
