@@ -658,7 +658,7 @@ function canRemoveCalendar(calendar) {
 }
 
 // Calendars the plugin did not create (Evolution's built-ins, other apps')
-// are hidden by disabling them in EDS, never deleted.
+// are hidden from this plugin only, never deleted or disabled in EDS.
 function canHideCalendar(calendar) {
   var id = String(calendar && calendar.id || '')
   return id !== '' && !canRemoveCalendar(calendar)
