@@ -2572,7 +2572,6 @@ def eds_snapshot(start: datetime, end: datetime, include_events: bool = True, if
     errors = []
     snapshot_incomplete = False
     eds_prune_duplicate_caldav(registry, modules)
-    migrate_legacy_hidden_calendars(registry)
     hidden_ids = set(read_hidden_calendar_ids())
     preserved_cache = read_cache()
     original_cache = preserved_cache or {"ok": True, "calendars": [], "events": [], "syncState": {}}
@@ -3585,49 +3584,18 @@ def hidden_calendars_file() -> Path:
     return cache_dir() / "hidden.json"
 
 
-HIDDEN_STATE_VERSION = 2
-
-
-def read_hidden_state() -> tuple[int, list[str]]:
-    # Version 1 (plugin 1.1.2) disabled hidden sources in EDS. Version 2 only
-    # filters them out here and never changes Evolution's shared state.
+def read_hidden_calendar_ids() -> list[str]:
     try:
         data = json.loads(hidden_calendars_file().read_text())
     except (OSError, ValueError):
-        return HIDDEN_STATE_VERSION, []
-    if not isinstance(data, dict):
-        return HIDDEN_STATE_VERSION, []
-    ids = data.get("ids")
-    ids = [str(item) for item in ids if isinstance(item, str) and item] if isinstance(ids, list) else []
-    version = data.get("version")
-    return (version if isinstance(version, int) else 1), ids
-
-
-def read_hidden_calendar_ids() -> list[str]:
-    return read_hidden_state()[1]
+        return []
+    ids = data.get("ids") if isinstance(data, dict) else None
+    return [str(item) for item in ids if isinstance(item, str) and item] if isinstance(ids, list) else []
 
 
 def write_hidden_calendar_ids(ids: list[str]) -> None:
     unique = sorted({str(item) for item in ids if item})
-    atomic_write_text(hidden_calendars_file(), json.dumps({"version": HIDDEN_STATE_VERSION, "ids": unique}) + "\n")
-
-
-def migrate_legacy_hidden_calendars(registry) -> None:
-    # Plugin 1.1.2 hid calendars by disabling them in EDS. Turn those back on
-    # once, keeping them hidden in the plugin, so Evolution and other apps
-    # see them again. The record is rewritten only after every source is
-    # back, so an interrupted run retries next time.
-    version, ids = read_hidden_state()
-    if version >= HIDDEN_STATE_VERSION or not ids:
-        return
-    for calendar_id in ids:
-        source = registry.ref_source(calendar_id)
-        if source is None or source.get_enabled():
-            continue
-        source.set_enabled(True)
-        if not registry.commit_source_sync(source, None):
-            return
-    write_hidden_calendar_ids(ids)
+    atomic_write_text(hidden_calendars_file(), json.dumps({"ids": unique}) + "\n")
 
 
 def hide_calendar(registry, modules: EdsModules, source) -> dict:
@@ -3637,7 +3605,6 @@ def hide_calendar(registry, modules: EdsModules, source) -> dict:
     if not source.has_extension(modules.EDataServer.SOURCE_EXTENSION_CALENDAR):
         raise ValueError("Calendar not found.")
     calendar_id = source.get_uid()
-    migrate_legacy_hidden_calendars(registry)
     write_hidden_calendar_ids(read_hidden_calendar_ids() + [calendar_id])
     remove_calendar_from_cache(calendar_id)
     return {"ok": True, "provider": "evolution-data-server", "calendarId": calendar_id, "hidden": True}
@@ -3645,12 +3612,6 @@ def hide_calendar(registry, modules: EdsModules, source) -> dict:
 
 def restore_hidden_calendars() -> dict:
     ids = read_hidden_calendar_ids()
-    if ids:
-        try:
-            modules = load_eds_modules()
-            migrate_legacy_hidden_calendars(modules.EDataServer.SourceRegistry.new_sync(None))
-        except Exception:
-            pass
     write_hidden_calendar_ids([])
     return {"ok": True, "provider": "evolution-data-server", "restored": ids}
 
