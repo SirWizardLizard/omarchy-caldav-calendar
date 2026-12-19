@@ -49,7 +49,7 @@ Do not use your Apple ID password. Apple requires an app-specific password.
 
 5. **Add CalDAV source**, then **Sync** if events are not there yet
 
-Remove a calendar later from settings. Calendars the plugin did not add, such as Evolution's built-in Personal and Birthdays & Anniversaries, get **Hide** instead: the plugin turns them off in Evolution rather than deleting them, and **Show hidden calendars** turns them back on.
+Remove a calendar later from settings. Calendars the plugin did not add, such as Evolution's built-in Personal and Birthdays & Anniversaries, get **Hide** instead. Hiding only affects this plugin: Evolution and other apps still see the calendar. **Show hidden calendars** brings them back.
 
 ## Other CalDAV
 
