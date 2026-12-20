@@ -586,7 +586,52 @@ assert len(created_expanded) == 1 and created_expanded[0]["rid"] == "20260802T12
 del ECal.recur_generate_instances_sync
 mod.component_event = original_component_event
 mod.ical_time_iso = original_time_iso
-print("ok - helper recurrence update scope")' "$ROOT/helper/omarchy-calendar-helper"
+print("ok - helper recurrence update scope")
+
+# Retry a create whose response was lost, using only the fake EDS client.
+class FakeLookupError(Exception):
+  def matches(self, domain, code): return self.args == (domain, code)
+class FakeCalClient(Client):
+  saved = None
+  writes = 0
+  def create_object_sync(self, event, flags, cancel):
+    self.writes += 1
+    self.saved = event
+    return True, event.uid
+  def get_object_sync(self, uid, rid, cancel):
+    if self.saved is None: raise FakeLookupError("eds", "missing")
+    assert uid == self.saved.uid
+    return True, self.saved
+from types import SimpleNamespace
+modules.GLib = SimpleNamespace(Error=FakeLookupError)
+ECal.Client = SimpleNamespace(error_quark=lambda: "eds")
+ECal.ClientError = SimpleNamespace(OBJECT_NOT_FOUND="missing")
+client = FakeCalClient()
+mod.eds_client_for_calendar = lambda key: (modules, object(), Source(), client)
+def build(loaded, uid, title, *args):
+  event = Existing()
+  event.uid, event.title = uid, title
+  return event
+mod.event_component_from_fields = build
+mod.component_event = lambda item, *args: dict(title=item.title, start=start, end=end, allDay=False, location="", description="")
+mod.merge_cache_created_series = lambda *args: None
+def save(title):
+  return mod.eds_create_event("cal", title, start, end, False, "", "", request_id="test-1", retry=True)
+assert save("Original")["uid"] == save("Original")["uid"] == "omarchy-calendar-test-1"
+assert client.writes == 1
+try:
+  save("Different")
+  raise AssertionError("A changed draft was silently treated as saved")
+except ValueError as error:
+  assert "different details" in str(error)
+client.get_object_sync = lambda *args: (False, None)
+try:
+  save("Original")
+  raise AssertionError("An inconclusive lookup must not issue another create")
+except RuntimeError as error:
+  assert "check the previous save" in str(error)
+assert client.writes == 1
+print("ok - retries reconcile existing, missing and uncertain EDS writes")' "$ROOT/helper/omarchy-calendar-helper"
 
 python3 -c 'from importlib.machinery import SourceFileLoader; import sys
 from datetime import UTC, datetime, timedelta

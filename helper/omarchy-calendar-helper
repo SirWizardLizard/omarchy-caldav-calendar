@@ -899,20 +899,43 @@ def event_component_from_fields(modules: EdsModules, uid: str, title: str, start
     return ical
 
 
-def eds_create_event(calendar_id: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, rrule: str = "") -> dict:
+def previous_create(modules, client, uid: str):
+    """A lost reply or a failed cache write can follow a successful EDS write."""
+    try:
+        ok, existing = client.get_object_sync(uid, None, None)
+    except modules.GLib.Error as error:
+        if error.matches(modules.ECal.Client.error_quark(), modules.ECal.ClientError.OBJECT_NOT_FOUND):
+            return None
+        raise
+    if not ok or existing is None:
+        raise RuntimeError("Could not check the previous save. Try again after syncing.")
+    return existing
+
+
+def eds_create_event(calendar_id: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, rrule: str = "", request_id: str = "", retry: bool = False) -> dict:
     modules, registry, source, client = eds_client_for_calendar(calendar_id)
     if client.is_readonly():
         raise ValueError(f"Calendar is read-only: {source.get_display_name()}")
 
-    uid = f"omarchy-calendar-{uuid4()}"
+    uid = f"omarchy-calendar-{request_id or uuid4()}"
     ical = event_component_from_fields(modules, uid, title, start, end, all_day, location, description, rrule)
-    ok, created_uid = client.create_object_sync(ical, modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE, None)
-    if not ok:
-        raise ValueError("EDS create_object_sync returned false.")
+    existing = previous_create(modules, client, uid) if retry and request_id else None
+    created_uid = uid
+    if existing is None:
+        ok, created_uid = client.create_object_sync(ical, modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE, None)
+        if not ok:
+            raise ValueError("EDS create_object_sync returned false.")
     calendar = source_calendar(source, registry, modules)
     calendar["readonly"] = False
     component = modules.ECal.Component.new_from_icalcomponent(ical.clone())
     event = component_event(component, calendar)
+    if existing is not None:
+        saved = modules.ECal.Component.new_from_icalcomponent(existing.clone())
+        stored = component_event(saved, calendar, modules, client)
+        fields = ("title", "start", "end", "allDay", "location", "description")
+        if any(stored[key] != event[key] for key in fields) or normalize_rrule(extract_rrule(existing)) != normalize_rrule(rrule):
+            raise ValueError("This draft was already saved with different details. Sync and edit the saved event.")
+        component, event = saved, stored
     created_events = created_event_instances(modules, client, component, calendar, event, start, end, rrule)
     merge_cache_created_series(created_events, event)
     return {"ok": True, "provider": "evolution-data-server", "calendar": calendar, "event": event, "events": created_events, "uid": created_uid or uid}
@@ -986,7 +1009,7 @@ def recurrence_id_time(modules: EdsModules, rid: str, template, client=None):
     return stamp
 
 
-def eds_update_event(calendar_id: str, uid: str, rid: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, scope: str = "", to_calendar_id: str = "") -> dict:
+def eds_update_event(calendar_id: str, uid: str, rid: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, scope: str = "", to_calendar_id: str = "", request_id: str = "", retry: bool = False) -> dict:
     if not uid:
         raise ValueError("update-event requires --uid.")
     modules, registry, source, client = eds_client_for_calendar(calendar_id)
@@ -1008,7 +1031,7 @@ def eds_update_event(calendar_id: str, uid: str, rid: str, title: str, start: da
     dest_id = str(to_calendar_id or "").strip()
     if dest_id and dest_id != calendar_id:
         rrule = "" if (scope == "this" and rid) else extract_rrule(existing)
-        payload = eds_create_event(dest_id, title, start, end, all_day, location, description, rrule)
+        payload = eds_create_event(dest_id, title, start, end, all_day, location, description, rrule, request_id, retry)
         eds_delete_event(calendar_id, uid, rid if scope == "this" and rid else "")
         return payload
 
@@ -3656,6 +3679,29 @@ def remove_cache_event(event_id: str) -> None:
     mutate_cache(remove)
 
 
+def save_event(args, start: datetime, end: datetime) -> dict:
+    if args.provider not in ("eds", "evolution-data-server"):
+        raise ValueError(f"{args.operation} currently requires the evolution-data-server provider.")
+    if (args.request_id or args.retry_calendar_id) and not re.fullmatch(r"[a-z0-9-]{1,64}", args.request_id):
+        raise ValueError("Invalid save request ID.")
+    location = apply_meeting(args.meeting_kind, args.meeting_url, args.location)
+    updating = args.operation == "update-event"
+    dest = (args.to_calendar_id or args.calendar_id) if updating else args.calendar_id
+    # A changed destination must not turn a lost reply into a second copy.
+    for previous_id in args.retry_calendar_id:
+        if previous_id == dest or (updating and previous_id == args.calendar_id):
+            continue
+        modules, _, _, client = eds_client_for_calendar(previous_id)
+        if previous_create(modules, client, f"omarchy-calendar-{args.request_id}") is not None:
+            raise ValueError("This draft was saved in another calendar. Sync and edit the saved event.")
+    retry = dest in args.retry_calendar_id
+    if updating:
+        return eds_update_event(args.calendar_id, args.uid, args.rid, args.title, start, end, args.all_day,
+                                location, args.description, args.scope, dest, args.request_id, retry)
+    return eds_create_event(dest, args.title, start, end, args.all_day, location, args.description,
+                            normalize_rrule(args.rrule), args.request_id, retry)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Return normalized calendar data as JSON")
     parser.add_argument("operation", choices=["snapshot", "list-calendars", "create-event", "update-event", "delete-event", "setup-caldav", "setup-webcal", "create-local-calendar", "update-calendars", "remove-calendar", "restore-hidden-calendars", "reminders-state", "reminders-save", "ensure-center-anchor", "eds-status"])
@@ -3664,6 +3710,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--to", dest="end", default=iso(datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=31)))
     parser.add_argument("--calendar-id", default="")
     parser.add_argument("--to-calendar-id", default="")
+    parser.add_argument("--request-id", default="")
+    parser.add_argument("--retry-calendar-id", action="append", default=[])
     parser.add_argument("--title", default="")
     parser.add_argument("--location", default="")
     parser.add_argument("--description", default="")
@@ -3696,17 +3744,8 @@ def main(argv: list[str]) -> int:
         if args.operation == "reminders-save":
             raw = read_stdin_limited(MAX_REMINDER_BYTES)
             return emit_json(write_reminders(json.loads(raw or "{}")))
-        if args.operation == "create-event":
-            location = apply_meeting(args.meeting_kind, args.meeting_url, args.location)
-            if args.provider not in ("eds", "evolution-data-server"):
-                raise ValueError("create-event currently requires the evolution-data-server provider.")
-            return emit_json(eds_create_event(args.calendar_id, args.title, start, end, args.all_day, location, args.description, normalize_rrule(args.rrule)))
-        if args.operation == "update-event":
-            location = apply_meeting(args.meeting_kind, args.meeting_url, args.location)
-            dest = args.to_calendar_id or args.calendar_id
-            if args.provider not in ("eds", "evolution-data-server"):
-                raise ValueError("update-event currently requires the evolution-data-server provider.")
-            return emit_json(eds_update_event(args.calendar_id, args.uid, args.rid, args.title, start, end, args.all_day, location, args.description, args.scope, dest))
+        if args.operation in ("create-event", "update-event"):
+            return emit_json(save_event(args, start, end))
         if args.operation == "delete-event":
             if not args.uid:
                 raise ValueError("delete-event requires --uid.")

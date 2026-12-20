@@ -31,6 +31,7 @@ Item {
   property int cacheToken: 0
   property string pendingCreateId: ""
   property var pendingUpdateOriginal: null
+  readonly property bool savingEvent: pendingCreateId !== "" || pendingUpdateOriginal !== null
   property var pendingUpdateEvents: []
   property string pendingUpdateScope: ""
   property var pendingDeleteEvents: []
@@ -442,6 +443,12 @@ Item {
     eventSaved(false, errorMessage)
   }
 
+  function dismissSaveError() {
+    if (status !== "error" || errorCode !== "") return
+    errorMessage = ""
+    status = "ready"
+  }
+
   function optimisticEvent(calendarId, id, uid, title, startIso, endIso, location, description, eventStatus, allDay) {
     var calendar = calendarById(calendarId) || {}
     return {
@@ -583,7 +590,7 @@ Item {
   }
 
   function deleteEvent(event, scope) {
-    if (!event || event.status === "saving" || !event.uid || String(event.id || "").indexOf("omarchy-calendar-pending-") === 0) return
+    if (savingEvent || !event || event.status === "saving" || !event.uid || String(event.id || "").indexOf("omarchy-calendar-pending-") === 0) return
     if (calendarIsReadonly(event.calendarId) || event.provider === "webcal") {
       rejectReadonlyMutation()
       return
@@ -624,7 +631,8 @@ Item {
     deleteProc.running = true
   }
 
-  function createEvent(calendarId, title, startIso, endIso, location, description, repeat, allDay, meetingUrl, meetingKind) {
+  function createEvent(calendarId, title, startIso, endIso, location, description, repeat, allDay, meetingUrl, meetingKind, requestId, previousCalendars) {
+    if (savingEvent) return
     var targetId = String(calendarId || defaultWritableCalendarId())
     if (!targetId || calendarIsReadonly(targetId)) {
       rejectReadonlyMutation()
@@ -633,7 +641,6 @@ Item {
     provider = "evolution-data-server"
     status = "saving"
     errorMessage = ""
-    if (createProc.running) createProc.running = false
     discardInFlightSnapshot()
     pendingCreateId = "omarchy-calendar-pending-" + Date.now()
     var pending = optimisticEvent(targetId, pendingCreateId, "", title, startIso, endIso, location, description, "saving", allDay)
@@ -647,6 +654,7 @@ Item {
     createProc.command = [
       helperPath(), "create-event",
       "--provider", provider,
+      "--request-id", String(requestId || ""),
       "--calendar-id", targetId,
       "--title", String(title || "(No title)"),
       "--from", String(startIso || ""),
@@ -657,11 +665,14 @@ Item {
       "--meeting-url", String(meetingUrl || ""),
       "--meeting-kind", String(meetingKind || "none")
     ]
+    for (var i = 0; i < (previousCalendars || []).length; i++)
+      createProc.command.push("--retry-calendar-id", previousCalendars[i])
     if (allDay) createProc.command.push("--all-day")
     createProc.running = true
   }
 
-  function updateEvent(event, title, startIso, endIso, location, description, scope, allDay, calendarId, meetingUrl, meetingKind) {
+  function updateEvent(event, title, startIso, endIso, location, description, scope, allDay, calendarId, meetingUrl, meetingKind, requestId, previousCalendars) {
+    if (savingEvent) return
     if (!event || event.status === "saving" || !event.uid || String(event.id || "").indexOf("omarchy-calendar-pending-") === 0) {
       root.eventSaved(false, "Could not save the event.")
       return
@@ -675,7 +686,6 @@ Item {
     provider = "evolution-data-server"
     status = "saving"
     errorMessage = ""
-    if (updateProc.running) updateProc.running = false
     discardInFlightSnapshot()
     pendingUpdateOriginal = event
     pendingUpdateScope = editScope
@@ -693,6 +703,7 @@ Item {
     updateProc.command = [
       helperPath(), "update-event",
       "--provider", provider,
+      "--request-id", String(requestId || ""),
       "--calendar-id", String(event.calendarId || defaultWritableCalendarId()),
       "--to-calendar-id", destId,
       "--uid", String(event.uid || ""),
@@ -706,6 +717,8 @@ Item {
       "--meeting-url", String(meetingUrl || ""),
       "--meeting-kind", String(meetingKind || "none")
     ]
+    for (var i = 0; i < (previousCalendars || []).length; i++)
+      updateProc.command.push("--retry-calendar-id", previousCalendars[i])
     if (allDay) updateProc.command.push("--all-day")
     updateProc.running = true
   }

@@ -28,6 +28,14 @@ Panel {
   property string createDateKey: todayKey
   property string viewMode: "month"
   property bool creatingEvent: false
+  property real editorReturnY: 0
+  property string draftBaseline: ""
+  property string draftRequestId: ""
+  property var attemptedCalendars: []
+  property bool savePending: false
+  readonly property bool saveBusy: savePending || !!(calendarService && calendarService.savingEvent)
+  readonly property bool hasDraft: draftBaseline !== ""
+  readonly property bool saveFailed: hasDraft && !savePending && draftRequestId !== ""
   property var editingEvent: null
   property bool showingSetup: false
   property bool showingSettings: false
@@ -45,7 +53,6 @@ Panel {
   property string createEndTime: "10:00"
   property bool createAllDay: false
   property string createMeetingUrl: ""
-  property string createMeetingKind: "none"
   property var createRecurrence: Model.defaultRecurrence(todayKey)
   property string editScope: "this"
   property var contextEvent: null
@@ -166,6 +173,12 @@ Panel {
   function refresh(forceSync) {
     root.today = new Date()
     if (!root.selectedKey) root.selectedKey = root.todayKey
+    if (viewMode === "work-week") {
+      selectedKey = Model.workWeekSelection(selectedKey, weekStart)
+      var selected = Model.dateFromKey(selectedKey)
+      viewYear = selected.getFullYear()
+      viewMonth = selected.getMonth()
+    }
     var range = activeRange()
     if (calendarService) calendarService.snapshot(range.start, range.end, provider, forceSync === true)
   }
@@ -197,8 +210,7 @@ Panel {
 
   function setView(mode) {
     viewMode = mode
-    creatingEvent = false
-    editingEvent = null
+    hideEditor()
     showingSetup = false
     showingSettings = false
     refresh()
@@ -211,26 +223,7 @@ Panel {
   }
 
   function startCreatingEvent() {
-    createError = ""
-    editingEvent = null
-    showingSetup = false
-    showingSettings = false
-    creatingEvent = true
-    editScope = "all"
-    createDateKey = selectedKey
-    createAllDay = false
-    createMeetingUrl = ""
-    createMeetingKind = "none"
-    createRecurrence = Model.defaultRecurrence(createDateKey)
-    createCalendarId = selectedWritableCalendarId()
-    Qt.callLater(function() {
-      titleField.text = ""
-      root.createStartTime = root.slotValueFromHour(9)
-      root.createEndTime = root.slotValueFromHour(9 + root.fixedEventDurationMinutes / 60)
-      root.createRecurrence = Model.defaultRecurrence(root.createDateKey)
-      locationField.text = ""
-      titleField.forceActiveFocus()
-    })
+    startCreatingEventAt(selectedKey, 9, 9 + fixedEventDurationMinutes / 60)
   }
 
   function timeText(hour, format) {
@@ -242,29 +235,12 @@ Panel {
   }
 
   function startCreatingEventAt(dayKey, startHour, endHour) {
+    if (!canStartDraft()) return
     var first = Math.min(startHour, endHour)
     var last = Math.max(startHour, endHour)
-    if (last <= first) last = first + root.fixedEventDurationMinutes / 60
-    root.createDateKey = dayKey
-    root.createAllDay = false
-    root.createMeetingUrl = ""
-    root.createMeetingKind = "none"
-    root.createError = ""
-    root.editingEvent = null
-    root.showingSetup = false
-    root.showingSettings = false
-    root.creatingEvent = true
-    root.editScope = "all"
-    root.createRecurrence = Model.defaultRecurrence(dayKey)
-    root.createCalendarId = root.selectedWritableCalendarId()
-    Qt.callLater(function() {
-      titleField.text = ""
-      root.createStartTime = root.slotValueFromHour(first)
-      root.createEndTime = root.slotValueFromHour(last)
-      root.createRecurrence = Model.defaultRecurrence(dayKey)
-      locationField.text = ""
-      titleField.forceActiveFocus()
-    })
+    if (last <= first) last = first + fixedEventDurationMinutes / 60
+    selectedKey = dayKey
+    startDraft(null, "all", dayKey, slotValueFromHour(first), slotValueFromHour(last))
   }
 
   function beginTimeSelection(dayKey, hour) {
@@ -272,6 +248,7 @@ Panel {
       root.closeEventMenu()
       return
     }
+    if (saveBusy) return
     root.draggingTimeSelection = true
     root.dragDayKey = dayKey
     root.dragStartHour = hour
@@ -313,8 +290,7 @@ Panel {
   }
 
   function startSettings() {
-    creatingEvent = false
-    editingEvent = null
+    hideEditor()
     showingSetup = false
     settingsError = ""
     setupError = ""
@@ -532,7 +508,7 @@ Panel {
   }
 
   function handleEventClick(event, mouse, item) {
-    if (!event || event.status === "saving") return
+    if (!event || event.status === "saving" || root.saveBusy) return
     if (eventMenu.opened) {
       root.closeEventMenu()
       return
@@ -619,40 +595,86 @@ Panel {
     setupPassword = ""
   }
 
-  function cancelCreatingEvent() {
+  // The form owns one in-memory draft, even while hidden or awaiting the helper.
+  function draftSignature() {
+    return JSON.stringify([titleField.text, createDateKey, createAllDay, createStartTime,
+      createEndTime, createMeetingUrl, locationField.text, createCalendarId, createRecurrence])
+  }
+
+  function showEditor() {
+    showingSetup = false
+    showingSettings = false
+    if (!creatingEvent) editorReturnY = calendarScroll.contentY
+    creatingEvent = true
+    calendarScroll.cancelFlick()
+    calendarScroll.contentY = 0
+    Qt.callLater(function() { if (root.creatingEvent) titleField.forceActiveFocus() })
+  }
+
+  function hideEditor(discard) {
+    if (!creatingEvent) return
     creatingEvent = false
+    if (!savePending && (discard || (!saveFailed && draftSignature() === draftBaseline))) clearDraft()
+    Qt.callLater(function() {
+      if (root.creatingEvent || root.showingSettings) return
+      calendarScroll.cancelFlick()
+      calendarScroll.contentY = Math.max(0, Math.min(root.editorReturnY, calendarScroll.contentHeight - calendarScroll.height))
+      keyCatcher.forceActiveFocus()
+    })
+  }
+
+  function clearDraft() {
+    draftBaseline = ""
+    draftRequestId = ""
+    attemptedCalendars = []
     editingEvent = null
-    createRecurrence = Model.defaultRecurrence(selectedKey)
-    createAllDay = false
-    createMeetingUrl = ""
-    createMeetingKind = "none"
     createError = ""
-    Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
+    titleField.text = ""
+    locationField.text = ""
+    createMeetingUrl = ""
+    createRecurrence = Model.defaultRecurrence(selectedKey)
+  }
+
+  function cancelCreatingEvent() {
+    if (savePending) return
+    if (saveFailed && calendarService && calendarService.errorMessage === createError)
+      calendarService.dismissSaveError()
+    hideEditor(true)
+  }
+
+  function canStartDraft() {
+    if (saveBusy) return false
+    if (!hasDraft || (!saveFailed && draftSignature() === draftBaseline)) return true
+    showEditor()
+    return false
+  }
+
+  function startDraft(event, scope, key, start, end) {
+    createError = ""
+    editingEvent = event
+    editScope = scope
+    createDateKey = key
+    createAllDay = !!(event && event.allDay)
+    createCalendarId = (event && event.calendarId) || selectedWritableCalendarId()
+    createStartTime = start
+    createEndTime = end
+    createRecurrence = Model.defaultRecurrence(key)
+    createMeetingUrl = (event && event.meetingUrl) || ""
+    titleField.text = (event && event.title) || ""
+    locationField.text = (event && event.location) || ""
+    draftBaseline = draftSignature()
+    showEditor()
   }
 
   function startEditingEvent(event, scope) {
-    if (!event) return
-    if (event.status === "saving" || !event.uid || root.eventIsReadonly(event)) return
-    createError = ""
-    showingSetup = false
-    showingSettings = false
-    editingEvent = event
-    editScope = scope || (root.eventIsRecurring(event) ? "this" : "all")
-    selectedKey = (event.allDay ? Model.eventDateKey(event) : Model.localDateKeyFromIso(event.start)) || selectedKey
-    createDateKey = selectedKey
-    createAllDay = event.allDay === true
-    createCalendarId = event.calendarId || selectedWritableCalendarId()
-    creatingEvent = true
-    Qt.callLater(function() {
-      titleField.text = event.title || ""
-      root.createStartTime = event.allDay ? "09:00" : root.slotValueFromIso(event.start)
-      root.createEndTime = event.allDay ? "10:00" : root.slotValueFromIso(event.end)
-      root.createRecurrence = Model.defaultRecurrence(root.createDateKey)
-      locationField.text = event.location || ""
-      root.createMeetingUrl = event.meetingUrl || ""
-      root.createMeetingKind = event.meetingUrl ? "link" : "none"
-      titleField.forceActiveFocus()
-    })
+    if (!event || event.status === "saving" || !event.uid || eventIsReadonly(event) || !canStartDraft()) return
+    var key = Model.eventDateKey(event) || selectedKey
+    // An overnight event may have started outside the displayed range.
+    if (viewMode === "month" || viewDays.some(function(day) { return Model.keyForDate(day) === key }))
+      selectedKey = key
+    startDraft(event, scope || (eventIsRecurring(event) ? "this" : "all"), key,
+      event.allDay ? "09:00" : slotValueFromIso(event.start),
+      event.allDay ? "10:00" : slotValueFromIso(event.end))
   }
 
   function setCreateDate(key) {
@@ -714,7 +736,7 @@ Panel {
   }
 
   function commitCreatingEvent() {
-    if (!creatingEvent) return
+    if (!creatingEvent || saveBusy) return
     createDateKey = Model.nextOccurrenceDate(createDateKey, createRecurrence)
     var startIso = createAllDay ? createDateKey : Model.dateTimeIso(createDateKey, createStartTime)
     var endIso = createAllDay ? Model.nextDateKey(createDateKey) : Model.endDateTimeIso(createDateKey, createStartTime, createEndTime)
@@ -738,8 +760,6 @@ Panel {
       return
     }
     var meetingUrl = meeting.url
-    root.createMeetingUrl = meetingUrl
-    root.createMeetingKind = meetingUrl ? "link" : "none"
     var location = locationField.text
     if (meetingUrl && location.indexOf(meetingUrl) < 0 && location.indexOf(meetingInput) < 0) location = location ? (location + " · " + meetingUrl) : meetingUrl
     var service = calendarService
@@ -747,16 +767,39 @@ Panel {
     var title = titleField.text
     var recurrence = Model.serializeRecurrence(root.createRecurrence)
     var allDay = createAllDay
-    var meetingKind = root.createMeetingKind
+    var meetingKind = meetingUrl ? "link" : "none"
     var scope = root.editScope
-    var destinationCalendarId = createCalendarId
-    creatingEvent = false
-    editingEvent = null
+    var destinationCalendarId = createCalendarId || calendarId
+    savePending = true
+    if (!draftRequestId) draftRequestId = Date.now() + "-" + Math.random().toString(36).slice(2)
     createError = ""
+    hideEditor()
     Qt.callLater(function() {
-      if (editedEvent) service.updateEvent(editedEvent, title, startIso, endIso, location, editedEvent.description || "", scope, allDay, destinationCalendarId, meetingUrl, meetingKind)
-      else service.createEvent(calendarId, title, startIso, endIso, location, "", recurrence, allDay, meetingUrl, meetingKind)
+      if (!service || service !== root.calendarService || service.savingEvent) {
+        root.finishSave(false, "Calendar service unavailable. Try again.")
+        return
+      }
+      var previous = root.attemptedCalendars
+      if (previous.indexOf(destinationCalendarId) < 0)
+        root.attemptedCalendars = previous.concat([destinationCalendarId])
+      if (editedEvent)
+        service.updateEvent(editedEvent, title, startIso, endIso, location, editedEvent.description || "",
+          scope, allDay, destinationCalendarId, meetingUrl, meetingKind, root.draftRequestId, previous)
+      else
+        service.createEvent(calendarId, title, startIso, endIso, location, "", recurrence,
+          allDay, meetingUrl, meetingKind, root.draftRequestId, previous)
     })
+  }
+
+  function finishSave(ok, message) {
+    if (!savePending) return
+    savePending = false
+    if (ok) {
+      clearDraft()
+      return
+    }
+    createError = message || "Could not save the event."
+    if (!showingSettings && !showingSetup) showEditor()
   }
 
   function openEvolution() {
@@ -802,8 +845,7 @@ Panel {
   Connections {
     target: calendarService
     function onEventSaved(ok, message) {
-      if (ok || root.creatingEvent) return
-      root.createError = message || "Could not save the event."
+      root.finishSave(ok, message)
     }
     function onSetupFinished(ok, message) {
       if (ok) {
@@ -826,9 +868,9 @@ Panel {
     bar: root.bar
     open: root.opened
     centerOnBar: true
-    focusTarget: keyCatcher
+    focusTarget: root.creatingEvent ? titleField : keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(root.compactEds ? 640 : (root.showDayPanel ? 1080 : 860)))
-    contentHeight: panel.fittedContentHeight(calendarScroll.contentHeight)
+    contentHeight: panel.fittedContentHeight(calendarScroll.anchors.topMargin + calendarScroll.contentHeight)
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -847,15 +889,134 @@ Panel {
         if (t === "[") root.movePeriod(-1)
         else if (t === "]") root.movePeriod(1)
         else if (t === "t" || t === "T") root.goToToday()
-        else if (t === "n" || t === "N") root.creatingEvent && !root.editingEvent ? root.cancelCreatingEvent() : root.startCreatingEvent()
+        else if (t === "n" || t === "N") root.creatingEvent ? root.hideEditor() : root.startCreatingEvent()
         else if (t === "m" || t === "M") root.setView("month")
         else if (t === "d" || t === "D") root.setView("day")
         else if (t === "w" || t === "W") root.setView("week")
       }
 
+      Item {
+        id: navigation
+        visible: !root.showingSettings && !root.compactEds
+        width: calendarColumn.width
+        anchors.horizontalCenter: parent.horizontalCenter
+        height: Math.max(viewControls.implicitHeight, titleColumn.implicitHeight, actionControls.implicitHeight, settingsTopButton.implicitHeight)
+
+        Row {
+          id: viewControls
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(4)
+          ViewButton { text: "Month"; selected: root.viewMode === "month"; onClicked: root.setView("month"); onDoubleClicked: { root.setView("month"); root.goToToday() } }
+          ViewButton { text: "Week"; selected: root.viewMode === "week"; onClicked: root.setView("week"); onDoubleClicked: { root.setView("week"); root.goToToday() } }
+          ViewButton { text: "Work week"; selected: root.viewMode === "work-week"; onClicked: root.setView("work-week"); onDoubleClicked: { root.setView("work-week"); root.goToToday() } }
+          ViewButton { text: "Day"; selected: root.viewMode === "day"; onClicked: root.setView("day"); onDoubleClicked: { root.setView("day"); root.goToToday() } }
+        }
+
+        Item {
+          id: titleNav
+          width: Style.space(260)
+          height: Math.max(previousButton.implicitHeight, titleColumn.implicitHeight, nextButton.implicitHeight)
+          anchors.horizontalCenter: parent.horizontalCenter
+          anchors.verticalCenter: parent.verticalCenter
+
+          PanelActionButton {
+            id: previousButton
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: "‹"
+            tooltipText: "Previous"
+            onClicked: root.movePeriod(-1)
+          }
+          Column {
+            id: titleColumn
+            anchors.left: previousButton.right
+            anchors.right: nextButton.left
+            anchors.leftMargin: Style.space(4)
+            anchors.rightMargin: Style.space(4)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(2)
+
+            Text {
+              width: parent.width
+              text: root.headline
+              color: Commons.Color.foreground
+              horizontalAlignment: Text.AlignHCenter
+              elide: Text.ElideRight
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.heading
+              font.bold: true
+
+              MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onDoubleClicked: root.goToToday()
+              }
+            }
+            Text {
+              width: parent.width
+              text: calendarService ? ((calendarService.syncing ? "Syncing" : (calendarService.lastSyncText === "Cached" || calendarService.lastSyncText === "Never synced" ? calendarService.lastSyncText : "Synced " + calendarService.lastSyncText)) + " · " + calendarService.calendars.length + " calendars") : "Calendar service not loaded"
+              color: Commons.Color.muted
+              horizontalAlignment: Text.AlignHCenter
+              elide: Text.ElideRight
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+          PanelActionButton {
+            id: nextButton
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: "›"
+            tooltipText: "Next"
+            onClicked: root.movePeriod(1)
+          }
+        }
+
+        Row {
+          id: actionControls
+          anchors.right: dayPanelToggle.left
+          anchors.rightMargin: Style.space(8)
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(6)
+          Button { id: syncButton; text: "Sync"; tooltipText: "Sync now"; onClicked: root.refresh(true) }
+          Button {
+            text: root.saveBusy ? "Saving…" : root.creatingEvent ? "Hide draft" : root.hasDraft ? "Review draft" : "Add event"
+            bordered: true
+            enabled: !root.saveBusy && (root.hasDraft || (calendarService && root.selectedWritableCalendarId() !== ""))
+            selected: root.hasDraft
+            onClicked: root.creatingEvent ? root.hideEditor() : root.startCreatingEvent()
+          }
+        }
+
+        PanelActionButton {
+          id: dayPanelToggle
+          visible: !root.showingSettings
+          anchors.right: settingsTopButton.left
+          anchors.rightMargin: Style.space(4)
+          anchors.verticalCenter: parent.verticalCenter
+          iconText: "\uebf4"
+          tooltipText: root.showDayPanel ? "Hide day panel" : "Show day panel"
+          bordered: root.showDayPanel
+          onClicked: root.toggleDayPanel()
+        }
+
+        PanelActionButton {
+          id: settingsTopButton
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          iconText: "󰒓"
+          tooltipText: root.showingSettings ? "Close settings" : "CalDav Calendar settings"
+          bordered: root.showingSettings
+          onClicked: root.toggleSettings()
+        }
+      }
+
       Flickable {
         id: calendarScroll
         anchors.fill: parent
+        anchors.topMargin: navigation.visible ? navigation.height + calendarColumn.spacing : 0
         contentWidth: width
         contentHeight: contentWrap.height
         clip: true
@@ -872,120 +1033,11 @@ Panel {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: Style.space(12)
 
-            Item {
-              visible: !root.showingSettings && !root.compactEds
-              width: parent.width
-              height: Math.max(viewControls.implicitHeight, titleColumn.implicitHeight, actionControls.implicitHeight, settingsTopButton.implicitHeight)
-
-              Row {
-                id: viewControls
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(4)
-                ViewButton { text: "Month"; selected: root.viewMode === "month"; onClicked: root.setView("month"); onDoubleClicked: { root.setView("month"); root.goToToday() } }
-                ViewButton { text: "Week"; selected: root.viewMode === "week"; onClicked: root.setView("week"); onDoubleClicked: { root.setView("week"); root.goToToday() } }
-                ViewButton { text: "Work week"; selected: root.viewMode === "work-week"; onClicked: root.setView("work-week"); onDoubleClicked: { root.setView("work-week"); root.goToToday() } }
-                ViewButton { text: "Day"; selected: root.viewMode === "day"; onClicked: root.setView("day"); onDoubleClicked: { root.setView("day"); root.goToToday() } }
-              }
-
-              Item {
-                id: titleNav
-                width: Style.space(260)
-                height: Math.max(previousButton.implicitHeight, titleColumn.implicitHeight, nextButton.implicitHeight)
-                anchors.horizontalCenter: parent.horizontalCenter
-                anchors.verticalCenter: parent.verticalCenter
-
-                PanelActionButton {
-                  id: previousButton
-                  anchors.left: parent.left
-                  anchors.verticalCenter: parent.verticalCenter
-                  iconText: "‹"
-                  tooltipText: "Previous"
-                  onClicked: root.movePeriod(-1)
-                }
-                Column {
-                  id: titleColumn
-                  anchors.left: previousButton.right
-                  anchors.right: nextButton.left
-                  anchors.leftMargin: Style.space(4)
-                  anchors.rightMargin: Style.space(4)
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(2)
-
-                  Text {
-                    width: parent.width
-                    text: root.headline
-                    color: Commons.Color.foreground
-                    horizontalAlignment: Text.AlignHCenter
-                    elide: Text.ElideRight
-                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                    font.pixelSize: Style.font.heading
-                    font.bold: true
-
-                    MouseArea {
-                      anchors.fill: parent
-                      hoverEnabled: true
-                      cursorShape: Qt.PointingHandCursor
-                      onDoubleClicked: root.goToToday()
-                    }
-                  }
-                  Text {
-                    width: parent.width
-                    text: calendarService ? ((calendarService.syncing ? "Syncing" : (calendarService.lastSyncText === "Cached" || calendarService.lastSyncText === "Never synced" ? calendarService.lastSyncText : "Synced " + calendarService.lastSyncText)) + " · " + calendarService.calendars.length + " calendars") : "Calendar service not loaded"
-                    color: Commons.Color.muted
-                    horizontalAlignment: Text.AlignHCenter
-                    elide: Text.ElideRight
-                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                    font.pixelSize: Style.font.bodySmall
-                  }
-                }
-                PanelActionButton {
-                  id: nextButton
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  iconText: "›"
-                  tooltipText: "Next"
-                  onClicked: root.movePeriod(1)
-                }
-              }
-
-              Row {
-                id: actionControls
-                anchors.right: dayPanelToggle.left
-                anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(6)
-                Button { id: syncButton; text: "Sync"; tooltipText: "Sync now"; onClicked: root.refresh(true) }
-                Button { text: "Add event"; bordered: true; enabled: calendarService && root.selectedWritableCalendarId() !== ""; selected: root.creatingEvent && !root.editingEvent; onClicked: root.creatingEvent && !root.editingEvent ? root.cancelCreatingEvent() : root.startCreatingEvent() }
-              }
-
-              PanelActionButton {
-                id: dayPanelToggle
-                visible: !root.showingSettings
-                anchors.right: settingsTopButton.left
-                anchors.rightMargin: Style.space(4)
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "\uebf4"
-                tooltipText: root.showDayPanel ? "Hide day panel" : "Show day panel"
-                bordered: root.showDayPanel
-                onClicked: root.toggleDayPanel()
-              }
-
-              PanelActionButton {
-                id: settingsTopButton
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "󰒓"
-                tooltipText: root.showingSettings ? "Close settings" : "CalDav Calendar settings"
-                bordered: root.showingSettings
-                onClicked: root.toggleSettings()
-              }
-            }
-
             SettingsPage { visible: root.showingSettings; width: parent.width }
 
             Rectangle {
               visible: root.creatingEvent && !root.showingSettings
+              Keys.onEscapePressed: root.hideEditor()
               width: parent.width
               height: createForm.implicitHeight + Style.space(20)
               radius: Style.cornerRadius
@@ -1436,8 +1488,8 @@ Panel {
                     id: createActions
                     anchors.right: parent.right
                     spacing: Style.space(8)
-                    Button { text: "Cancel"; onClicked: root.cancelCreatingEvent() }
-                    Button { text: root.editingEvent ? "Save" : "Create"; selected: true; onClicked: root.commitCreatingEvent() }
+                    Button { text: root.saveFailed ? "Discard" : "Cancel"; onClicked: root.cancelCreatingEvent() }
+                    Button { text: root.saveFailed ? "Retry" : root.editingEvent ? "Save" : "Create"; selected: true; enabled: !root.saveBusy; onClicked: root.commitCreatingEvent() }
                   }
                 }
               }
@@ -1445,6 +1497,7 @@ Panel {
 
             Text {
               visible: !root.showingSettings && calendarService && calendarService.status === "error" && !root.compactEds
+                && !(root.saveFailed && calendarService.errorMessage === root.createError)
               width: parent.width
               text: calendarService ? calendarService.errorMessage : ""
               textFormat: Text.PlainText
@@ -2898,6 +2951,66 @@ Panel {
     }
   }
 
+  component OutsideHours: Column {
+    id: outside
+    required property var grid
+    required property string period
+    property string expandedKey: ""
+    readonly property int expandedIndex: root.viewDays.findIndex(function(day) {
+      return Model.keyForDate(day) === outside.expandedKey
+    })
+    visible: grid.layouts.some(function(day) { return day[outside.period].length > 0 })
+    spacing: Style.space(4)
+    width: grid.width
+
+    function revealLaterEvents() {
+      if (!visible || !expandedKey || root.creatingEvent) return
+      var top = outside.mapToItem(contentWrap, 0, 0).y
+      calendarScroll.contentY = Math.max(0, Math.min(top, calendarScroll.contentHeight - calendarScroll.height))
+    }
+
+    Connections {
+      target: root
+      function onSelectedKeyChanged() { outside.expandedKey = "" }
+      function onViewModeChanged() { outside.expandedKey = "" }
+    }
+
+    Item {
+      width: parent.width
+      height: Style.space(22)
+      Repeater {
+        model: outside.grid.layouts
+        Button {
+          required property var modelData
+          required property int index
+          readonly property int count: modelData[outside.period].length
+          visible: count > 0
+          x: outside.grid.gridLeft + index * (width + outside.grid.columnGap)
+          width: outside.grid.columnWidth()
+          height: parent.height
+          horizontalPadding: Style.space(2)
+          verticalPadding: 0
+          fontSize: Style.font.caption
+          selected: outside.expandedIndex === index
+          text: count + (outside.period === "earlier" ? " earlier" : " later")
+          onClicked: {
+            var key = Model.keyForDate(root.viewDays[index])
+            root.selectedKey = key
+            outside.expandedKey = outside.expandedKey === key ? "" : key
+            if (outside.expandedKey && outside.period === "later")
+              Qt.callLater(outside.revealLaterEvents)
+          }
+        }
+      }
+    }
+
+    EventList {
+      width: parent.width
+      visible: events.length > 0
+      events: outside.grid.layouts[outside.expandedIndex]?.[outside.period] || []
+    }
+  }
+
   component TimeGridView: Column {
     id: timeGridView
     spacing: Style.space(6)
@@ -2908,6 +3021,9 @@ Panel {
     readonly property int gridLeft: Style.space(48)
     readonly property int gridRight: Style.space(8)
     readonly property int columnGap: Style.space(4)
+    readonly property var layouts: root.viewDays.map(function(day) {
+      return Model.timeGridDay(root.eventGroups, Model.keyForDate(day), timeGridView.hourStart, timeGridView.hourEnd)
+    })
 
     function columnWidth() {
       return Math.max(1, (timeGridView.width - timeGridView.gridLeft - timeGridView.gridRight - Math.max(0, root.viewDays.length - 1) * timeGridView.columnGap) / Math.max(1, root.viewDays.length))
@@ -3052,6 +3168,8 @@ Panel {
       }
     }
 
+    OutsideHours { grid: timeGridView; period: "earlier" }
+
     Item {
       width: parent.width
       height: timeGridView.hourCount * timeGridView.hourHeight
@@ -3112,8 +3230,6 @@ Panel {
           required property date modelData
           required property int index
           property string key: Model.keyForDate(modelData)
-          property var dayEvents: Model.eventsForDay(root.eventGroups, key)
-          property var timedEvents: Model.layoutTimedEvents(dayEvents, key, timeGridView.hourStart, timeGridView.hourEnd)
           x: timeGridView.gridLeft + index * (timeGridView.columnWidth() + timeGridView.columnGap)
           y: 0
           width: timeGridView.columnWidth()
@@ -3167,7 +3283,7 @@ Panel {
           }
 
           Repeater {
-            model: dayColumn.timedEvents
+            model: timeGridView.layouts[dayColumn.index]?.segments || []
             EventCard {
               z: 4
               required property var modelData
@@ -3176,7 +3292,8 @@ Panel {
               x: Style.space(3) + modelData.lane * (laneWidth + laneGap)
               y: timeGridView.yForHour(modelData.startHour)
               width: laneWidth
-              height: Math.max(Style.space(22), (modelData.endHour - modelData.startHour) * timeGridView.hourHeight)
+              height: Math.max(modelData.clipped ? 1 : Style.space(22), (modelData.endHour - modelData.startHour) * timeGridView.hourHeight)
+              clip: modelData.clipped
               mode: "block"
               event: modelData.event
               onClicked: function(mouse) { root.handleEventClick(event, mouse, this) }
@@ -3186,6 +3303,7 @@ Panel {
       }
     }
 
+    OutsideHours { grid: timeGridView; period: "later" }
   }
 
   component EventCard: Rectangle {
@@ -3220,7 +3338,7 @@ Panel {
       anchors.fill: parent
       anchors.leftMargin: Style.space(8)
       anchors.rightMargin: Style.space(4)
-      anchors.topMargin: Style.space(4)
+      anchors.topMargin: card.height < Style.space(22) ? 0 : Style.space(4)
       anchors.bottomMargin: Style.space(4)
       spacing: Style.space(1)
       Text {
