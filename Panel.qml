@@ -93,7 +93,9 @@ Panel {
   readonly property var calendarColors: setting("calendarColors", {})
   readonly property var calendarColorPalette: Model.DEFAULT_CALENDAR_COLORS
   readonly property var eventGroups: calendarService ? calendarService.eventsByDay : ({})
-  readonly property var weeks: Model.monthGrid(viewYear, viewMonth, weekStart, todayKey, eventGroups)
+  readonly property int chipFontSize: Math.max(9, Style.font.caption - 1)
+  readonly property int chipLeftInset: Style.space(6)
+  readonly property int chipRightInset: Style.space(3)
   readonly property var selectedEvents: Model.eventsForDay(eventGroups, selectedKey)
   readonly property var viewDays: Model.daysForView(selectedKey, viewMode, weekStart)
   readonly property string provider: setting("provider", "evolution-data-server")
@@ -202,6 +204,15 @@ Panel {
     showingSetup = false
     showingSettings = false
     refresh()
+  }
+
+  function openDay(key) {
+    if (eventMenu.opened) {
+      closeEventMenu()
+      return
+    }
+    selectedKey = key
+    setView("day")
   }
 
   function dayKey(date) { return Model.keyForDate(date) }
@@ -2732,11 +2743,60 @@ Panel {
     }
   }
 
+  component MonthOverflow: Rectangle {
+    id: overflow
+    required property var day
+    implicitWidth: Math.max(Style.space(24), extraLabel.implicitWidth + Style.space(8))
+    radius: Style.space(3)
+    color: Util.alpha(Commons.Color.accent, moreMouse.pressed ? 0.36 : moreMouse.containsMouse ? 0.26 : 0.14)
+    opacity: day.inMonth || moreMouse.containsMouse ? 1 : 0.65
+
+    Text {
+      id: extraLabel
+      anchors.centerIn: parent
+      text: "+" + Commons.I18n.formatNumber(overflow.day.extra)
+      textFormat: Text.PlainText
+      color: Commons.Color.foreground
+      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+      font.pixelSize: root.chipFontSize
+      font.bold: true
+    }
+    MouseArea {
+      id: moreMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.openDay(overflow.day.key)
+    }
+    PanelToolTip {
+      visible: moreMouse.containsMouse
+      text: moreMouse.containsMouse ? Model.monthOverflowText(overflow.day, root.eventGroups, root.timeFormat) : ""
+      fontFamily: extraLabel.font.family
+    }
+  }
+
   component MonthView: Column {
     id: monthView
     spacing: Style.space(4)
     readonly property int weekNumberWidth: root.showWeekNumbers ? Style.space(32) : 0
     readonly property int weekNumberGap: root.showWeekNumbers ? Style.space(4) : 0
+    readonly property int dayHeight: Style.space(80)
+    readonly property int verticalInset: Style.space(2)
+    readonly property int rowGap: Style.space(1)
+    readonly property int headerHeight: Math.max(Style.space(16), Math.ceil(dateMetrics.height))
+    readonly property var preview: Model.monthPreviewLayout(dayHeight - 2 * verticalInset - headerHeight, Math.ceil(chipMetrics.height), rowGap)
+
+    FontMetrics {
+      id: dateMetrics
+      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+      font.pixelSize: Style.font.caption
+      font.bold: true
+    }
+    FontMetrics {
+      id: chipMetrics
+      font.family: dateMetrics.font.family
+      font.pixelSize: root.chipFontSize
+    }
 
     Row {
       spacing: Style.space(4)
@@ -2756,14 +2816,14 @@ Panel {
     }
 
     Repeater {
-      model: root.weeks
+      model: Model.monthGrid(root.viewYear, root.viewMonth, root.weekStart, root.todayKey, root.eventGroups, monthView.preview.rows)
       Row {
         required property var modelData
         spacing: Style.space(4)
         Text {
           visible: root.showWeekNumbers
           width: monthView.weekNumberWidth
-          height: Style.space(80)
+          height: monthView.dayHeight
           text: modelData.week
           color: Commons.Color.foreground
           verticalAlignment: Text.AlignVCenter
@@ -2777,11 +2837,23 @@ Panel {
             id: monthDay
             required property var modelData
             width: (monthView.width - monthView.weekNumberWidth - monthView.weekNumberGap - Style.space(24)) / 7
-            height: Style.space(80)
+            height: monthView.dayHeight
             radius: Style.cornerRadius
             color: modelData.key === root.selectedKey ? Util.alpha(Commons.Color.accent, 0.22) : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent, Commons.Color.urgent)
             border.color: modelData.key === root.selectedKey ? Commons.Color.accent : "transparent"
             border.width: modelData.key === root.selectedKey ? 1 : 0
+
+            // Give long titles a second line only after every preview has a row.
+            readonly property var wrappedRows: {
+              var events = modelData.previews
+              var spare = monthView.preview.rows - events.length
+              var available = dayContent.width - root.chipLeftInset - root.chipRightInset
+              var wrapped = []
+              for (var i = 0; i < events.length && wrapped.length < spare; i++) {
+                if (chipMetrics.advanceWidth(events[i].title) > available) wrapped.push(i)
+              }
+              return wrapped
+            }
 
             MouseArea {
               anchors.fill: parent
@@ -2794,37 +2866,46 @@ Panel {
                 root.selectedKey = monthDay.modelData.key
                 if (mouse.button === Qt.RightButton) root.startCreatingEvent()
               }
-              onDoubleClicked: {
-                root.selectedKey = monthDay.modelData.key
-                root.setView("day")
-              }
+              onDoubleClicked: root.openDay(monthDay.modelData.key)
             }
 
             Column {
+              id: dayContent
               anchors.fill: parent
-              anchors.margins: Style.space(4)
-              spacing: Style.space(2)
+              anchors.margins: Style.space(3)
+              anchors.topMargin: monthView.verticalInset
+              anchors.bottomMargin: monthView.verticalInset
+              spacing: monthView.rowGap
 
               Item {
                 width: parent.width
-                height: Style.space(18)
+                height: monthView.headerHeight
                 Rectangle {
                   visible: monthDay.modelData.today
-                  width: Style.space(18)
-                  height: Style.space(18)
+                  anchors.left: parent.left
+                  width: parent.height
+                  height: parent.height
                   radius: width / 2
                   color: Commons.Color.accent
                 }
                 Text {
+                  anchors.left: parent.left
                   anchors.verticalCenter: parent.verticalCenter
-                  x: monthDay.modelData.today ? 0 : 0
-                  width: monthDay.modelData.today ? Style.space(18) : implicitWidth
-                  horizontalAlignment: monthDay.modelData.today ? Text.AlignHCenter : Text.AlignLeft
-                  text: monthDay.modelData.day
+                  width: parent.height
+                  horizontalAlignment: Text.AlignHCenter
+                  text: Commons.I18n.formatNumber(monthDay.modelData.day)
+                  textFormat: Text.PlainText
                   color: monthDay.modelData.today ? Commons.Color.popups.background : (monthDay.modelData.inMonth ? Commons.Color.foreground : Util.alpha(Commons.Color.foreground, 0.55))
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                  font.family: dateMetrics.font.family
                   font.pixelSize: Style.font.caption
                   font.bold: monthDay.modelData.today || monthDay.modelData.key === root.selectedKey
+                }
+
+                Loader {
+                  active: monthDay.modelData.extra > 0
+                  anchors.right: parent.right
+                  height: parent.height
+                  sourceComponent: MonthOverflow { day: monthDay.modelData }
                 }
               }
 
@@ -2832,8 +2913,10 @@ Panel {
                 model: monthDay.modelData.previews
                 EventCard {
                   required property var modelData
+                  required property int index
                   width: parent.width
-                  height: Style.space(14)
+                  wrapChip: monthDay.wrappedRows.indexOf(index) !== -1
+                  height: wrapChip ? 2 * monthView.preview.height + monthView.rowGap : monthView.preview.height
                   mode: "chip"
                   dimmed: !monthDay.modelData.inMonth
                   event: modelData
@@ -2842,15 +2925,6 @@ Panel {
                     root.handleEventClick(event, mouse, this)
                   }
                 }
-              }
-
-              Text {
-                visible: monthDay.modelData.extra > 0
-                width: parent.width
-                text: "+" + monthDay.modelData.extra + " more"
-                color: monthDay.modelData.inMonth ? Commons.Color.foreground : Util.alpha(Commons.Color.foreground, 0.55)
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.pixelSize: Math.max(9, Style.font.caption - 1)
               }
             }
           }
@@ -3192,6 +3266,7 @@ Panel {
     id: card
     property var event: ({})
     property string mode: "row"
+    property bool wrapChip: false
     property bool dimmed: false
     signal clicked(var mouse)
 
@@ -3271,19 +3346,21 @@ Panel {
         }
       }
 
-      Text {
-        visible: card.mode === "chip"
+    Text {
+      visible: card.mode === "chip"
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
-      anchors.leftMargin: Style.space(6)
-      anchors.rightMargin: Style.space(3)
+      anchors.leftMargin: root.chipLeftInset
+      anchors.rightMargin: root.chipRightInset
       text: (card.event && card.event.title) || ""
       textFormat: Text.PlainText
       color: card.labelColor
+      wrapMode: card.wrapChip ? Text.Wrap : Text.NoWrap
+      maximumLineCount: card.wrapChip ? 2 : 1
       elide: Text.ElideRight
       font.family: root.bar ? root.bar.fontFamily : Style.font.family
-      font.pixelSize: Math.max(9, Style.font.caption - 1)
+      font.pixelSize: root.chipFontSize
     }
 
     Row {
