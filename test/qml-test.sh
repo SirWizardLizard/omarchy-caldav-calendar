@@ -113,11 +113,16 @@ commit = re.search(r"function commitCreatingEvent\(\) \{(.*?)\n  \}", panel, re.
 if commit is None:
     raise SystemExit("not ok - create event submit handler is missing")
 body = commit.group(1)
-closed = body.find("creatingEvent = false")
+closed = body.find("hideEditor()")
 deferred = body.find("Qt.callLater(function()")
 dispatched = body.find("service.createEvent(")
 if closed < 0 or deferred < 0 or dispatched < 0 or not closed < deferred < dispatched:
     raise SystemExit("not ok - create dialog must close before deferred event creation")
+if "savePending = true" not in body[:closed] or "if (!creatingEvent || saveBusy) return" not in body:
+    raise SystemExit("not ok - duplicate submission during deferred dispatch")
+for process in ("createProc", "updateProc"):
+    if f"{process}.running = false" in service:
+        raise SystemExit(f"not ok - a second save can interrupt {process}")
 if "mergeEvents(expanded)" not in service or "mergeEvent(expanded[i])" in service:
     raise SystemExit("not ok - optimistic recurring events must be merged in one batch")
 print("ok - create dialog closes before batched optimistic event creation")

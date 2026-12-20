@@ -263,6 +263,18 @@ function daysForView(selectedKey, viewMode, weekStart) {
   return days
 }
 
+function workWeekSelection(key, weekStart) {
+  var selected = dateFromKey(key)
+  if (selected.getDay() !== 0 && selected.getDay() !== 6) return key
+  // The visible Friday and Monday depend on which day starts the week.
+  var days = daysForView(key, 'work-week', weekStart)
+  var closest = days[0]
+  for (var i = 1; i < days.length; i++) {
+    if (Math.abs(days[i] - selected) < Math.abs(closest - selected)) closest = days[i]
+  }
+  return keyForDate(closest)
+}
+
 function viewRange(selectedKey, viewMode, weekStart) {
   var days = daysForView(selectedKey, viewMode, weekStart)
   var first = days[0]
@@ -314,12 +326,24 @@ function nextDateKey(dayKey) {
 }
 
 function layoutTimedEvents(events, dayKey, hourStart, hourEnd) {
-  var segments = eventsForDay(events, dayKey).filter(function(event) { return event.allDay !== true }).map(function(event) {
-    var start = Math.max(hourStart, eventHour(event, dayKey))
-    var end = Math.min(hourEnd, eventEndHour(event, dayKey))
-    if (end <= start) end = Math.min(hourEnd, start + 0.5)
-    return { event: event, startHour: start, endHour: end, lane: 0, lanes: 1 }
-  }).filter(function(segment) { return segment.endHour > hourStart && segment.startHour < hourEnd })
+  return timeGridDay(events, dayKey, hourStart, hourEnd).segments
+}
+
+function timeGridDay(events, dayKey, hourStart, hourEnd) {
+  var segments = []
+  var earlier = []
+  var later = []
+  eventsForDay(events, dayKey).forEach(function(event) {
+    if (event.allDay) return
+    var start = eventHour(event, dayKey)
+    var end = eventEndHour(event, dayKey)
+    if (end <= hourStart) earlier.push(event)
+    else if (start >= hourEnd) later.push(event)
+    else segments.push({
+      event: event, startHour: Math.max(hourStart, start), endHour: Math.min(hourEnd, end),
+      clipped: start < hourStart || end > hourEnd, lane: 0, lanes: 1
+    })
+  })
 
   segments.sort(function(a, b) {
     if (a.startHour !== b.startHour) return a.startHour - b.startHour
@@ -350,7 +374,7 @@ function layoutTimedEvents(events, dayKey, hourStart, hourEnd) {
     clusterEnd = Math.max(clusterEnd, segment.endHour)
   })
   finishCluster()
-  return segments
+  return { segments: segments, earlier: earlier, later: later }
 }
 
 function eventCountForDay(events, key) {
@@ -1099,6 +1123,8 @@ if (typeof module !== 'undefined') module.exports = {
   keyForDate,
   localDateKeyFromIso,
   layoutTimedEvents,
+  timeGridDay,
+  workWeekSelection,
   monthDayOptions,
   meetingFromText,
   normalizeMeetingUrl,

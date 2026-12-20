@@ -154,6 +154,16 @@ assert.equal(model.dateTimeIso('2026-08-20', '13pm'), '')
 assert.deepEqual(model.daysForView('2026-08-20', 'work-week', 1).map(model.keyForDate), ['2026-08-17', '2026-08-18', '2026-08-19', '2026-08-20', '2026-08-21'])
 assert.deepEqual(model.daysForView('2026-08-20', 'week', 1).map(model.keyForDate), ['2026-08-17', '2026-08-18', '2026-08-19', '2026-08-20', '2026-08-21', '2026-08-22', '2026-08-23'])
 assert.equal(model.daysForView('2026-08-20', 'day', 1).map(model.keyForDate)[0], '2026-08-20')
+for (const [key, firstDay, expected] of [
+  ['2026-12-19', 0, '2026-12-18'], ['2026-12-19', 1, '2026-12-18'],
+  ['2026-12-20', 0, '2026-12-21'], ['2026-12-20', 1, '2026-12-18'],
+  ['2026-12-23', 0, '2026-12-23'], ['2026-12-23', 1, '2026-12-23'],
+  ['2027-01-31', 0, '2027-02-01'], ['2023-01-01', 1, '2022-12-30']
+]) {
+  const selected = model.workWeekSelection(key, firstDay)
+  assert.equal(selected, expected)
+  assert.deepEqual(model.viewRange(selected, 'work-week', firstDay), model.viewRange(key, 'work-week', firstDay))
+}
 assert.equal(model.viewTitle('2026-08-20', 'day', 1), 'Thursday, August 20')
 assert.equal(model.viewTitle('2026-08-20', 'week', 1), 'August 17-23, 2026')
 assert.equal(model.eventHour({ start: model.dateTimeIso('2026-08-20', '09:30') }), 9.5)
@@ -181,6 +191,22 @@ assert.equal(nightLayoutFri[0].endHour, 24)
 assert.equal(nightLayoutSat.length, 1)
 assert.equal(nightLayoutSat[0].startHour, 0)
 assert.equal(nightLayoutSat[0].endHour, 2)
+assert.equal(model.layoutTimedEvents([overnight], '2026-08-22', 8, 18).length, 0)
+const limitedDay = '2026-08-20'
+const limitedEvents = [
+  ['early', '06:00', '06:30'], ['ends at opening', '07:00', '08:00'],
+  ['morning', '07:45', '08:15'], ['afternoon', '17:45', '18:30'],
+  ['starts at closing', '18:00', '19:00'], ['late', '21:00', '22:00']
+].map(([id, start, end]) => ({ id, start: localIso(limitedDay, start), end: localIso(limitedDay, end) }))
+limitedEvents.push({ id: 'all day', start: limitedDay, allDay: true })
+const limited = model.timeGridDay(model.eventsByDay(limitedEvents), limitedDay, 8, 18)
+assert.deepEqual(limited.earlier.map(e => e.id), ['early', 'ends at opening'])
+assert.deepEqual(limited.later.map(e => e.id), ['starts at closing', 'late'])
+assert.deepEqual(limited.segments.map(s => [s.event.id, s.startHour, s.endHour, s.lanes]), [
+  ['morning', 8, 8.25, 1], ['afternoon', 17.75, 18, 1]
+])
+assert.equal(limited.segments[0].event.start, localIso(limitedDay, '07:45'))
+assert.equal(model.layoutTimedEvents(limitedEvents, limitedDay, 0, 24).length, 6)
 assert.equal(model.eventListTime(overnight, '2026-08-22', '12h'), '12 AM')
 const midnightEnd = { id: 'mid', title: 'Till midnight', start: model.dateTimeIso('2026-08-21', '22:00'), end: model.dateTimeIso('2026-08-22', '00:00'), allDay: false }
 assert.deepEqual(model.eventDayKeys(midnightEnd), ['2026-08-21'])
