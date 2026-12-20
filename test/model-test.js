@@ -77,13 +77,38 @@ assert.equal(model.eventIsPast({ start: '2026-08-21T14:00:00Z', end: '2026-08-21
 assert.equal(model.eventIsPast({ start: '2026-08-21', end: '2026-08-22', allDay: true }, new Date(2026, 7, 21, 15, 0)), false)
 assert.equal(model.eventIsPast({ start: '2026-08-20', allDay: true }, new Date(2026, 7, 21, 15, 0)), true)
 
-const overflow = model.monthGrid(2026, 7, 1, '2026-08-20', model.eventsByDay([
-  { id: 'a', title: 'A', start: localIso('2026-08-20', '09:00'), end: localIso('2026-08-20', '10:00') },
-  { id: 'b', title: 'B', start: localIso('2026-08-20', '10:00'), end: localIso('2026-08-20', '11:00') },
-  { id: 'c', title: 'C', start: localIso('2026-08-20', '11:00'), end: localIso('2026-08-20', '12:00') }
-])).flatMap(week => week.days).find(day => day.key === '2026-08-20')
-assert.equal(overflow.previews.length, 2)
-assert.equal(overflow.extra, 1)
+assert.deepEqual(model.monthPreviewLayout(60, 12, 1), { rows: 4, height: 14 })
+assert.deepEqual(model.monthPreviewLayout(60, 14, 1), { rows: 4, height: 14 })
+assert.deepEqual(model.monthPreviewLayout(59, 14, 1), { rows: 3, height: 18 })
+assert.deepEqual(model.monthPreviewLayout(60, 16, 1), { rows: 3, height: 19 })
+assert.deepEqual(model.monthPreviewLayout(10, 12, 1), { rows: 0, height: 0 })
+
+const busyKey = '2026-08-20'
+const busyEvents = model.eventsByDay([
+  ...Array.from({ length: 9 }, (_, i) => ({
+    id: String(i), title: 'Meeting ' + i,
+    start: localIso(busyKey, (10 + i) + ':00'), end: localIso(busyKey, (11 + i) + ':00')
+  })),
+  { id: 'all', title: 'Work', start: busyKey, end: '2026-08-21', allDay: true }
+])
+function busyDay(count, limit) {
+  const entries = { [busyKey]: busyEvents[busyKey].slice(0, count) }
+  return model.monthGrid(2026, 7, 1, busyKey, entries, limit).flatMap(week => week.days).find(day => day.key === busyKey)
+}
+for (const count of [0, 1, 2, 3, 4, 5, 10]) {
+  const day = busyDay(count)
+  assert.equal(day.eventCount, count)
+  assert.deepEqual(day.previews.map(event => event.id), ['all', '0', '1', '2'].slice(0, count))
+  assert.equal(day.extra, Math.max(0, count - 4))
+}
+const compactDay = busyDay(10, 3)
+assert.equal(compactDay.previews.length, 3)
+assert.equal(compactDay.extra, 7)
+assert.equal(busyDay(10, 0).extra, 10)
+assert.equal(model.monthOverflowText(busyDay(10), busyEvents, '12h'), '1 PM  Meeting 3\n2 PM  Meeting 4\n3 PM  Meeting 5\n4 PM  Meeting 6\n5 PM  Meeting 7\n…')
+assert.equal(model.monthOverflowText(compactDay, busyEvents, '24h').split('\n')[0], '12:00  Meeting 2')
+const markup = { [busyKey]: [{ title: '<img src="https://evil.test/x">Lunch\nmeeting', allDay: true }] }
+assert.equal(model.monthOverflowText(busyDay(1, 0), markup, '24h'), 'All day  Lunch meeting')
 
 const response = model.parseHelperResponse(JSON.stringify({ ok: true, provider: 'mock', calendars: [], events }))
 assert.equal(response.ok, true)

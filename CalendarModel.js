@@ -415,14 +415,36 @@ function isoWeek(year, month, day) {
   return Math.ceil((((date - yearStart) / 86400000) + 1) / 7)
 }
 
-function monthGrid(year, month, weekStart, todayKey, groupedEvents) {
+var MONTH_PREVIEW_ROWS = 4
+
+function monthPreviewLayout(availableHeight, lineHeight, gap) {
+  // Each row has a gap above it, including the first row below the date.
+  var rows = Math.max(0, Math.min(MONTH_PREVIEW_ROWS, Math.floor(availableHeight / (lineHeight + gap))))
+  return { rows: rows, height: rows ? Math.floor(availableHeight / rows) - gap : 0 }
+}
+
+function monthOverflowText(day, groupedEvents, format) {
+  var events = eventsForDay(groupedEvents, day.key)
+  var first = day.previews.length
+  var lines = events.slice(first, first + 5).map(function(event) {
+    var title = plainDisplay(event.title).replace(/\s+/g, ' ').trim()
+    if (title.length > 48) title = title.slice(0, 47) + '…'
+    return eventListTime(event, day.key, format) + '  ' + title
+  })
+  if (day.extra > lines.length) lines.push('…')
+  return lines.join('\n')
+}
+
+function monthGrid(year, month, weekStart, todayKey, groupedEvents, previewLimit) {
   var cursor = startOfWeek(new Date(year, month, 1), weekStart)
+  var limit = previewLimit === undefined ? MONTH_PREVIEW_ROWS : previewLimit
   var weeks = []
   for (var row = 0; row < 6; row++) {
     var days = []
     for (var col = 0; col < 7; col++) {
       var key = keyForDate(cursor)
       var dayEvents = eventsForDay(groupedEvents || {}, key)
+      var previews = dayEvents.slice(0, limit)
       days.push({
         key: key,
         year: cursor.getFullYear(),
@@ -433,8 +455,8 @@ function monthGrid(year, month, weekStart, todayKey, groupedEvents) {
         weekend: cursor.getDay() === 0 || cursor.getDay() === 6,
         today: key === todayKey,
         eventCount: dayEvents.length,
-        previews: dayEvents.slice(0, 2),
-        extra: Math.max(0, dayEvents.length - 2)
+        previews: previews,
+        extra: dayEvents.length - previews.length
       })
       cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 1)
     }
@@ -1104,6 +1126,8 @@ if (typeof module !== 'undefined') module.exports = {
   normalizeMeetingUrl,
   meetingProviderLabel,
   monthGrid,
+  monthOverflowText,
+  monthPreviewLayout,
   monthNameOptions,
   monthRange,
   monthlyOccurrenceOptions,

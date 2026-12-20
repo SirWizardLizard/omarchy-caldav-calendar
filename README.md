@@ -27,6 +27,8 @@ The plugin needs Evolution Data Server. If it is not installed, the clock opens 
 - Join Zoom, Google Meet, or Teams from a link on the event
 - Optional desktop reminder 5–30 minutes before timed events
 
+Month view shows up to four events per day. Long titles can use a second line when there's room. Hover over the **+N** beside a date to see the next five events and their times, or click it to open Day view.
+
 <p align="center">
   <img src="screenshots/week.png" alt="Week view" width="480">
 </p>
