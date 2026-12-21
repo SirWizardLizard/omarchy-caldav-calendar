@@ -8,6 +8,9 @@ ShellRoot {
   property int step: 0
   property real offset: 0
   property string signature: ""
+  property string placed: ""
+  property string save: ""
+  property string hoursTop: ""
   property string key: "2026-12-16"
   property var busyDay: []
   readonly property var feed: ({id: "work", name: "Holidays", provider: "webcal", readonly: true})
@@ -73,10 +76,25 @@ ShellRoot {
     var title = find(panel.toolbar, n => n.text === panel.headline)
     check(title && !title.truncated && find(panel.toolbar, n => n.text === "Today"), "full date and Today")
   }
+  function place(item) {
+    var point = item.mapToItem(panel, 0, 0)
+    return [point.x, point.y, item.height].map(Math.round).join()
+  }
+  // Everything a pointer may be resting on, plus the size the panel asks for.
+  function landmarks() {
+    var labels = ["Month", "Week", "Work week", "Day", "Today", "Sync"]
+    var items = labels.map(label => find(panel.toolbar, n => n.text === label && n.implicitHeight > 20))
+    items.push(find(panel.toolbar, n => n.iconText === "‹"), find(panel.toolbar, n => n.iconText === "›"),
+      find(panel.toolbar, n => n.bordered && ["Add event", "Hide form", "Draft"].includes(n.text)), panel.month)
+    return items.map(place).concat(panel.frameWidth, panel.frameHeight).join(" ")
+  }
+  function checkPlaced(label) {
+    check(landmarks() === placed, label + " moved the calendar\n" + placed + "\n" + landmarks())
+  }
   function checkEditor() {
     var y = panel.actions.mapToItem(panel, 0, 0).y
     check(panel.creatingEvent && panel.title.activeFocus, "editor focus")
-    check(panel.scroller.contentY === 0 && y > 0 && y + panel.actions.height <= panel.height, "visible actions")
+    check(y > 0 && y + panel.actions.height <= panel.height, "visible actions")
   }
 
   Timer {
@@ -105,12 +123,14 @@ ShellRoot {
           click(find(panel, n => n.text === "1 earlier"))
           break
         case 3:
-          check(find(panel, n => n.mode === "row" && n.event.title === "Early"), "earlier list")
+          check(panel.browser.opened && panel.list.count === 1 && panel.list.model[0].title === "Early", "earlier agenda")
+          keyPress(Qt.Key_Escape)
           click(find(panel, n => n.text === "1 later"))
           check(panel.selectedKey === test.key, "later selection")
           break
         case 4:
-          check(find(panel, n => n.mode === "row" && n.event.title === "Late"), "later list")
+          check(panel.browser.opened && panel.list.count === 1 && panel.list.model[0].title === "Late", "later agenda")
+          panel.browser.close()
           panel.setView("day")
           break
         case 5:
@@ -123,6 +143,7 @@ ShellRoot {
           break
         case 7:
           test.checkEditor()
+          check(panel.scroller.contentY === test.offset, "editor leaves the hours in place")
           panel.cancelCreatingEvent()
           break
         case 8:
@@ -151,7 +172,7 @@ ShellRoot {
           break
         case 11:
           check(!panel.creatingEvent && panel.hasDraft, "Escape keeps draft")
-          check(find(panel, n => n.text === "Review draft"), "review action")
+          check(find(panel, n => n.text === "Draft"), "review action")
           panel.startCreatingEventAt("2026-12-18", 10, 11)
           break
         case 12:
@@ -346,7 +367,7 @@ ShellRoot {
           check(panel.browser.opened && panel.list.count === 10, "agenda with sidebar")
           input.keyClick(Qt.Key_Escape, Qt.NoModifier, 5)
           test.loadDay([test.feed], test.busyDay)
-          click(find(panel.toolbar, n => n.text === "Review draft"))
+          click(find(panel.toolbar, n => n.text === "Draft"))
           break
         case 38:
           check(panel.creatingEvent && panel.title.text === "Keep me", "agenda and read-only mode preserve draft")
@@ -535,8 +556,97 @@ ShellRoot {
           panel.meeting.forceActiveFocus()
           break
         case 55:
+          break // let the scroll finish
+        case 56:
           check(panel.meeting.mapToItem(panel,0,0).y + panel.meeting.height < panel.actions.mapToItem(panel,0,0).y,
             "scroll focused field above pinned footer")
+          panel.cancelCreatingEvent()
+          panel.height = panel.frameHeight
+          backend.cachedCalendars = [{id: "work", name: "Work"}, {id: "home", name: "Home"}]
+          test.loadDay(backend.calendars, [test.event("Early", "06:00", "06:30"), test.event("Planning", "09:00", "10:00")])
+          panel.setView("month")
+          break
+        case 57:
+        case 69:
+          panel.width = test.step === 57 ? 860 : 1080
+          panel.settings = {showDayPanel: test.step === 69}
+          break
+        case 58:
+        case 70:
+          break // let the day panel finish resizing
+        case 59:
+        case 71:
+          test.placed = test.landmarks()
+          panel.startCreatingEventAt(test.key, 9, 10)
+          break
+        case 60:
+        case 72:
+          test.checkPlaced("add event")
+          test.save = test.place(panel.actions)
+          panel.title.text = "Draft"
+          panel.createEndTime = "xx"
+          check(panel.draftProblem !== "", "schedule problem")
+          break
+        case 61:
+        case 73:
+          test.checkPlaced("draft")
+          check(test.place(panel.actions) === test.save, "a problem leaves Save in place")
+          panel.createEndTime = "10:00"
+          panel.repeatOpen = true
+          panel.locationOpen = true
+          break
+        case 62:
+        case 74:
+          test.checkPlaced("optional fields")
+          panel.hideEditor()
+          test.checkPlaced("hidden draft")
+          panel.startCreatingEvent()
+          panel.cancelCreatingEvent()
+          panel.dismissedNotice = ""
+          backend.errorMessage = "Sync failed"
+          backend.status = "error"
+          break
+        case 63:
+        case 75:
+          check(find(panel, n => n.text === "Dismiss"), "sync notice")
+          test.checkPlaced("sync error")
+          click(find(panel, n => n.text === "Dismiss"))
+          check(panel.notice === "", "dismiss notice")
+          backend.errorCode = "eds-starting"
+          backend.status = "loading"
+          break
+        case 64:
+        case 76:
+          test.checkPlaced("calendar service starting")
+          backend.errorCode = ""
+          backend.errorMessage = ""
+          backend.status = "ready"
+          panel.startSettings()
+          break
+        case 65:
+        case 77:
+          test.checkPlaced("settings")
+          panel.cancelSettings()
+          panel.setView("week")
+          break
+        case 66:
+        case 78:
+          test.checkPlaced("week")
+          test.hoursTop = test.place(panel.scroller)
+          panel.selectedKey = "2026-12-30"
+          break
+        case 67:
+        case 79:
+          test.checkPlaced("year boundary")
+          check(test.place(panel.scroller) === test.hoursTop, "hours stay put without early events")
+          panel.setView("day")
+          break
+        case 68:
+        case 80:
+          test.checkPlaced("day")
+          panel.selectedKey = test.key
+          panel.setView("month")
+          if (test.step === 68) break
           console.log("panel workflows passed")
           Qt.quit()
         }

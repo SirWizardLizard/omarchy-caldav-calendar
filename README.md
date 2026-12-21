@@ -33,7 +33,7 @@ Use **Shift + Arrow** in Month view to select a date. Press **A** for its agenda
 
 In Week and Day views, click a group of short meetings to see their individual times and titles. Simultaneous meetings appear side by side. Right-click an event or click a read-only event to see its details, copy them, or join a supported meeting.
 
-Press **N** or choose **Add event**. Check the calendar beside the heading, type a title and press **Enter** to save. From other fields, use **Ctrl + Enter**. **Esc** closes a picker first, then hides an unfinished draft. Choose **Review draft** to resume. If you only have read-only calendars, the clock offers to add a writable calendar.
+Press **N** or choose **Add event**. Check the calendar beside the heading, type a title and press **Enter** to save. From other fields, use **Ctrl + Enter**. **Esc** closes a picker first, then hides an unfinished draft. Choose **Draft** to resume. The form opens over the calendar, so the dates behind it stay put. If you only have read-only calendars, the clock offers to add a writable calendar.
 
 Type a time such as **2:15 PM** or **14:15**. The up and down arrows adjust it by 15 minutes, or by one minute with **Shift**. **Alt + Down** opens the picker. Changing Start keeps the duration until you adjust End. An earlier end time means the next day. Choose **End date** for longer events. For an all-day event, **Through** is the last day included.
 
@@ -90,7 +90,7 @@ Paste a Zoom, Meet, or Teams URL on the event (`meet.google.com/…` is fine). *
 
 ## Reminders
 
-In **Settings**, choose **Remind me** to turn reminders off or set them for 5, 10, 15 or 30 minutes before timed events. Click a meeting notification to join. Expand **Visible hours** to set separate week and day ranges. Choose **Save changes** to apply your preferences.
+In **Settings**, choose **Remind me** to turn reminders off or set them for 5, 10, 15 or 30 minutes before timed events. Click a meeting notification to join. Expand **Visible hours** to set separate week and day ranges. Events outside them appear as **earlier** and **later** counts; choose one to list them. Choose **Save changes** to apply your preferences.
 
 <p align="center">
   <img src="screenshots/settings.png" alt="Settings" width="800">

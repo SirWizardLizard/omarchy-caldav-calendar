@@ -28,7 +28,6 @@ Panel {
   property string createDateKey: todayKey
   property string viewMode: "month"
   property bool creatingEvent: false
-  property real editorReturnY: 0
   property string draftBaseline: ""
   property string draftRequestId: ""
   property var attemptedCalendars: []
@@ -121,7 +120,28 @@ Panel {
   readonly property bool needsEdsInstall: calendarService && calendarService.errorCode === "eds-bindings-missing"
   readonly property bool edsLoading: calendarService && calendarService.errorCode === "eds-starting"
   readonly property bool edsStuck: calendarService && calendarService.errorCode === "eds-stuck"
-  readonly property bool compactEds: !showingSettings && (needsEdsInstall || edsLoading || edsStuck)
+  readonly property bool compactEds: !showingSettings && !!needsEdsInstall
+  property string dismissedNotice: ""
+  readonly property string notice: {
+    if (!calendarService || calendarService.status !== "error" || needsEdsInstall) return ""
+    var message = calendarService.errorMessage
+    return (saveFailed && message === createError) || message === dismissedNotice ? "" : message
+  }
+  // Drives the panel width and the day panel together, so toggling it resizes in one motion.
+  property real sidebarShare: showDayPanel ? 1 : 0
+  Behavior on sidebarShare {
+    enabled: root.opened
+    NumberAnimation { duration: Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+  }
+  // Every view, form and message shares the month's frame, so none of them resizes the panel.
+  readonly property real frameWidth: Style.space(compactEds ? 640 : 860 + 220 * sidebarShare)
+  readonly property real frameHeight: compactEds ? calendarColumn.implicitHeight
+    : calendarScroll.anchors.topMargin + monthViewRoot.implicitHeight
+  // First matching line shows in the editor's reserved status row.
+  readonly property string draftProblem: createError
+    || (scheduleError && (validateDraft || (!startTime.editing && !endTime.editing)) ? scheduleError : "")
+    || repeatError
+    || (meetingOpen && invalidMeeting && (validateDraft || !meetingField.activeFocus) ? "Paste a Zoom, Google Meet, or Teams link." : "")
   readonly property int customWeekStartHour: clampedHour(setting("customWeekStartHour", 8), 8)
   readonly property int customWeekEndHour: clampedEndHour(setting("customWeekEndHour", 18), 18, customWeekStartHour)
   readonly property int customDayStartHour: clampedHour(setting("customDayStartHour", 0), 0)
@@ -165,7 +185,9 @@ Panel {
     root.now = new Date()
     if (calendarService) calendarService.setReminderMinutes(root.reminderMinutes, root.timeFormat)
     refresh(!!(calendarService && calendarService.status !== "ready"))
+    dismissedNotice = ""
     root.controller.show()
+    timeGridRoot.showRelevantHours()
   }
 
   function close() {
@@ -259,14 +281,17 @@ Panel {
     viewMonth = today.getMonth()
     selectedKey = todayKey
     refresh()
+    timeGridRoot.showRelevantHours()
   }
 
   function setView(mode) {
+    var changed = viewMode !== mode
     viewMode = mode
     hideEditor()
     showingSetup = false
     showingSettings = false
     refresh()
+    if (changed) timeGridRoot.showRelevantHours()
   }
 
   function openDay(key) {
@@ -348,10 +373,7 @@ Panel {
     setupUser = ""
     setupPassword = ""
     showingSetup = true
-    Qt.callLater(function() {
-      if (root.showingSetup) calendarScroll.contentY = Math.max(0, Math.min(preferences.setupItem.mapToItem(contentWrap, 0, 0).y,
-        calendarScroll.contentHeight - calendarScroll.height))
-    })
+    Qt.callLater(function() { if (root.showingSetup) preferences.showItem(preferences.setupItem) })
   }
 
   function cancelSetup() {
@@ -371,8 +393,7 @@ Panel {
     settingsBaseline = settingsSignature()
     hoursExpanded = false
     showingSettings = true
-    calendarScroll.cancelFlick()
-    calendarScroll.contentY = 0
+    preferences.toTop()
     preferences.forceActiveFocus()
   }
 
@@ -722,28 +743,11 @@ Panel {
       createRecurrence, intervalField.valid, countField.valid])
   }
 
-  function reveal(item) {
-    if (!item || !item.visible || !(creatingEvent || showingSettings)) return
-    var node = item
-    while (node && node !== calendarColumn) {
-      if (node instanceof ActionFooter) return
-      node = node.parent
-    }
-    if (!node || item === preferences) return
-    var top = item.mapToItem(contentWrap, 0, 0).y
-    var bottom = top + item.height + Style.spacing.controlHeight + Style.space(28)
-    var limit = Math.max(0, calendarScroll.contentHeight - calendarScroll.height)
-    var y = Math.min(top - Style.space(8), Math.max(calendarScroll.contentY, bottom - calendarScroll.height))
-    calendarScroll.contentY = Math.max(0, Math.min(limit, y))
-  }
-
   function showEditor() {
     showingSetup = false
     showingSettings = false
-    if (!creatingEvent) editorReturnY = calendarScroll.contentY
     creatingEvent = true
-    calendarScroll.cancelFlick()
-    calendarScroll.contentY = 0
+    editorSheet.toTop()
     Qt.callLater(function() { if (root.creatingEvent) titleField.forceActiveFocus() })
   }
 
@@ -752,10 +756,7 @@ Panel {
     creatingEvent = false
     if (!savePending && (discard || (!saveFailed && draftSignature() === draftBaseline))) clearDraft()
     Qt.callLater(function() {
-      if (root.creatingEvent || root.showingSettings) return
-      calendarScroll.cancelFlick()
-      calendarScroll.contentY = Math.max(0, Math.min(root.editorReturnY, calendarScroll.contentHeight - calendarScroll.height))
-      keyCatcher.forceActiveFocus()
+      if (!root.creatingEvent && !root.showingSettings) keyCatcher.forceActiveFocus()
     })
   }
 
@@ -919,11 +920,7 @@ Panel {
     if (scheduleError || repeatError || invalidMeeting) {
       if (repeatError) repeatOpen = true
       if (invalidMeeting) meetingOpen = true
-      Qt.callLater(function() {
-        if (root.scheduleError) root.reveal(scheduleWarning)
-        else if (root.repeatError) root.reveal(repeatWarning)
-        else meetingField.forceActiveFocus()
-      })
+      if (!scheduleError && !repeatError) Qt.callLater(function() { meetingField.forceActiveFocus() })
       return false
     }
     return true
@@ -1060,8 +1057,8 @@ Panel {
     open: root.opened
     centerOnBar: true
     focusTarget: root.creatingEvent ? titleField : root.showingSettings ? preferences : keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(root.compactEds ? 640 : (root.showDayPanel ? 1080 : 860)))
-    contentHeight: panel.fittedContentHeight(calendarScroll.anchors.topMargin + calendarScroll.contentHeight)
+    contentWidth: panel.fittedContentWidth(root.frameWidth)
+    contentHeight: panel.fittedContentHeight(root.frameHeight)
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -1103,12 +1100,12 @@ Panel {
 
       Item {
         id: navigation
-        visible: !root.showingSettings && !root.compactEds
+        visible: !root.compactEds
         width: calendarColumn.width
         anchors.horizontalCenter: parent.horizontalCenter
         readonly property real between: actionControls.x - viewControls.width - Style.space(16)
-        readonly property real titleWidth: Math.ceil(headlineText.implicitWidth) + previousButton.width + nextButton.width + Style.space(8)
-        readonly property bool stacked: between < Math.max(Style.space(284), titleWidth)
+        // Depends only on the panel's size: a longer title shrinks to fit instead of moving the controls.
+        readonly property bool stacked: between < Style.space(272)
         readonly property int controlsHeight: Math.max(viewControls.implicitHeight, actionControls.implicitHeight, settingsTopButton.implicitHeight)
         readonly property real centerY: stacked ? controlsHeight / 2 : height / 2
         height: stacked ? controlsHeight + Style.space(6) + titleNav.height : Math.max(controlsHeight, titleNav.height)
@@ -1126,7 +1123,7 @@ Panel {
 
         Item {
           id: titleNav
-          width: Math.min(Math.max(Style.space(350), navigation.titleWidth), navigation.stacked ? parent.width : navigation.between)
+          width: Math.min(Style.space(350), navigation.stacked ? parent.width : navigation.between)
           height: Math.max(previousButton.implicitHeight, titleColumn.implicitHeight, nextButton.implicitHeight)
           x: navigation.stacked ? (parent.width - width) / 2 : (viewControls.width + actionControls.x - width) / 2
           y: navigation.stacked ? navigation.height - height : navigation.centerY - height / 2
@@ -1151,6 +1148,10 @@ Panel {
             Text {
               id: headlineText
               width: parent.width
+              height: Math.ceil(headlineMetrics.height)
+              verticalAlignment: Text.AlignVCenter
+              fontSizeMode: Text.HorizontalFit
+              minimumPixelSize: Math.round(Style.font.heading * 0.7)
               text: root.headline
               color: Commons.Color.foreground
               horizontalAlignment: Text.AlignHCenter
@@ -1159,6 +1160,12 @@ Panel {
               font.pixelSize: Style.font.heading
               font.bold: true
 
+              FontMetrics {
+                id: headlineMetrics
+                font.family: headlineText.font.family
+                font.pixelSize: Style.font.heading
+                font.bold: true
+              }
               MouseArea {
                 anchors.fill: parent
                 hoverEnabled: true
@@ -1168,7 +1175,7 @@ Panel {
             }
             Text {
               width: parent.width
-              text: calendarService ? ((calendarService.syncing ? "Syncing" : (calendarService.lastSyncText === "Cached" || calendarService.lastSyncText === "Never synced" ? calendarService.lastSyncText : "Synced " + calendarService.lastSyncText)) + " · " + calendarService.calendars.length + " calendars") : "Calendar service not loaded"
+              text: root.edsLoading ? "Starting Evolution Data Server…" : calendarService ? ((calendarService.syncing ? "Syncing" : (calendarService.lastSyncText === "Cached" || calendarService.lastSyncText === "Never synced" ? calendarService.lastSyncText : "Synced " + calendarService.lastSyncText)) + " · " + calendarService.calendars.length + " calendars") : "Calendar service not loaded"
               color: root.secondaryText
               horizontalAlignment: Text.AlignHCenter
               elide: Text.ElideRight
@@ -1193,12 +1200,13 @@ Panel {
           y: navigation.centerY - height / 2
           spacing: Style.space(6)
           Button { text: "Today"; tooltipText: "Go to today (T)"; onClicked: root.goToToday() }
-          Button { id: syncButton; text: "Sync"; tooltipText: "Sync now"; onClicked: root.refresh(true) }
-          Button {
-            text: root.saveBusy ? "Saving…" : root.creatingEvent ? "Hide draft" : root.hasDraft ? "Review draft" : "Add event"
+          Button { id: syncButton; text: "Sync"; tooltipText: "Sync now"; onClicked: { root.dismissedNotice = ""; root.refresh(true) } }
+          SteadyButton {
+            labels: ["Add event", "Hide form", "Saving…"]
+            text: root.saveBusy ? "Saving…" : root.creatingEvent ? "Hide form" : root.hasDraft ? "Draft" : "Add event"
             bordered: true
-            enabled: !root.writeBusy && (root.hasDraft || !!calendarService)
-            tooltipText: root.hasDraft || root.canCreate ? "" : "Add a writable calendar"
+            enabled: !root.writeBusy && !root.edsLoading && (root.hasDraft || !!calendarService)
+            tooltipText: root.hasDraft ? (root.creatingEvent ? "" : "Review your unsaved draft") : root.canCreate ? "" : "Add a writable calendar"
             selected: root.hasDraft
             onClicked: root.creatingEvent ? root.hideEditor() : root.startCreatingEvent()
           }
@@ -1206,7 +1214,6 @@ Panel {
 
         PanelActionButton {
           id: dayPanelToggle
-          visible: !root.showingSettings
           anchors.right: settingsTopButton.left
           anchors.rightMargin: Style.space(4)
           y: navigation.centerY - height / 2
@@ -1230,8 +1237,8 @@ Panel {
       Connections {
         target: keyCatcher.Window.window
         function onActiveFocusItemChanged() {
-          if (root.creatingEvent || root.showingSettings)
-            Qt.callLater(function() { root.reveal(keyCatcher.Window.window?.activeFocusItem) })
+          var sheet = root.showingSettings ? preferences : root.creatingEvent ? editorSheet : null
+          if (sheet) Qt.callLater(function() { sheet.reveal(keyCatcher.Window.window?.activeFocusItem) })
         }
       }
       Shortcut {
@@ -1256,569 +1263,12 @@ Panel {
 
           Column {
             id: calendarColumn
-            width: Math.min(parent.width, Style.space(root.compactEds ? 620 : (root.showDayPanel ? 1060 : 820)))
+            width: Math.min(parent.width, Style.space(root.compactEds ? 620 : 820 + 240 * root.sidebarShare))
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: Style.space(12)
 
-            SettingsPage { id: preferences; visible: root.showingSettings; width: parent.width }
-
-            Rectangle {
-              visible: root.creatingEvent && !root.showingSettings
-              Keys.onEscapePressed: root.hideEditor()
-              width: parent.width
-              height: createForm.implicitHeight + Style.space(20)
-              radius: Style.cornerRadius
-              color: Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
-              border.color: Commons.Color.accent
-              border.width: 1
-
-              Column {
-                id: createForm
-                anchors.fill: parent
-                anchors.margins: Style.space(10)
-                spacing: Style.space(8)
-
-                Item {
-                  width: parent.width
-                  height: Style.spacing.controlHeight
-                  PopupLabel {
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: parent.width - calendarPicker.width - Style.space(12)
-                    font.bold: true
-                    text: !root.editingEvent ? "New event" : !root.eventIsRecurring(root.editingEvent)
-                      ? "Edit event" : root.editScope === "all" ? "Edit entire series" : "Edit this occurrence"
-                  }
-                  Row {
-                    id: calendarPicker
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(8)
-                    Rectangle {
-                      width: Style.space(10)
-                      height: width
-                      radius: width / 2
-                      anchors.verticalCenter: parent.verticalCenter
-                      color: root.eventColor({ calendarId: root.createCalendarId })
-                    }
-                    Dropdown {
-                      id: createCalendarDropdown
-                      width: Math.min(createForm.width * 0.48, Style.space(300))
-                      showLabel: false
-                      value: root.createCalendarId
-                      options: root.writableCalendarOptions()
-                      visible: options.length > 1
-                      onChanged: function(value) {
-                        root.createCalendarId = value
-                        createCalendarDropdown.value = Qt.binding(function() { return root.createCalendarId })
-                      }
-                    }
-                    FieldLabel {
-                      visible: !createCalendarDropdown.visible
-                      text: createCalendarDropdown.currentLabel() || "No writable calendar"
-                      textFormat: Text.PlainText
-                      font.pixelSize: Style.font.bodySmall
-                      font.bold: false
-                      width: Math.min(implicitWidth, createCalendarDropdown.width)
-                      elide: Text.ElideRight
-                    }
-                  }
-                }
-
-                TextField {
-                  id: titleField
-                  width: parent.width
-                  placeholderText: "Add title"
-                  onAccepted: root.commitCreatingEvent()
-                }
-
-                Flow {
-                  width: parent.width
-                  spacing: Style.space(10)
-                  DatePicker {
-                    id: startDate
-                    label: root.editingSeries ? "Occurrence" : "Date"
-                    enabled: !root.editingSeries
-                    value: root.createDateKey
-                    onChanged: function(value) { root.setCreateDate(value) }
-                  }
-                  TimePicker {
-                    id: startTime
-                    visible: !root.createAllDay
-                    label: "Start"
-                    value: root.createStartTime
-                    onChanged: function(value) { root.changeStart(value) }
-                  }
-                  TimePicker {
-                    id: endTime
-                    visible: !root.createAllDay
-                    label: "End"
-                    value: root.createEndTime
-                    allowMidnight: true
-                    onChanged: function(value) { root.changeEnd(value) }
-                  }
-                  DatePicker {
-                    visible: root.createAllDay
-                    label: "Through"
-                    value: root.createThroughKey
-                    onChanged: function(value) { root.createThroughKey = value }
-                  }
-                  Column {
-                    visible: !!root.timing
-                    spacing: Style.space(4)
-                    FieldLabel { text: "Duration" }
-                    FieldLabel {
-                      height: Style.spacing.controlHeight
-                      verticalAlignment: Text.AlignVCenter
-                      text: root.timing ? Model.durationLabel(root.timing.minutes) : ""
-                      font.pixelSize: Style.font.bodySmall
-                      font.bold: false
-                    }
-                  }
-                  Column {
-                    spacing: Style.space(4)
-                    FieldLabel { text: "All day" }
-                    FormSwitch {
-                      id: allDay
-                      accessibleName: "All day"
-                      height: Style.spacing.controlHeight
-                      checked: root.createAllDay
-                      onToggled: root.createAllDay = !root.createAllDay
-                    }
-                  }
-                }
-
-                Row {
-                  visible: !root.createAllDay && (!!root.createEndKey || (!!root.timing && root.timing.endKey !== root.firstKey))
-                  spacing: Style.space(8)
-                  FieldLabel {
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: root.timing?.endKey === Model.nextDateKey(root.firstKey) ? "Next day" : "End date"
-                  }
-                  DatePicker {
-                    id: endDate
-                    onClosed: {
-                      if (root.createEndKey === root.createDateKey) root.createEndKey = ""
-                      if (!root.createEndKey && endDateButton.visible) endDateButton.forceActiveFocus()
-                    }
-                    showLabel: false
-                    value: root.createEndKey || Model.nextDateKey(root.createDateKey)
-                    onChanged: function(value) {
-                      root.endAdjusted = true
-                      root.createEndKey = value === root.createDateKey ? "" : value
-                    }
-                  }
-                }
-                FormWarning {
-                  id: scheduleWarning
-                  text: root.scheduleError
-                  visible: text !== "" && (root.validateDraft || (!startTime.editing && !endTime.editing))
-                }
-                PopupLabel {
-                  visible: root.editingSeries
-                  text: "Changes apply to every occurrence. The first date and repeat rule stay the same."
-                  font.pixelSize: Style.font.caption
-                  color: root.secondaryText
-                }
-
-                Column {
-                  id: repeatSection
-                  visible: !root.editingEvent && root.repeatOpen
-                  width: parent.width
-                  spacing: Style.space(6)
-                  Flow {
-                    width: parent.width
-                    spacing: Style.space(8)
-                    Dropdown {
-                      id: presetPicker
-                      width: Style.space(260)
-                      showLabel: false
-                      value: root.customRepeat ? "custom" : root.createRecurrence.freq
-                      readonly property date day: Model.dateFromKey(root.createDateKey)
-                      options: [
-                        { value: "never", label: "Does not repeat" },
-                        { value: "daily", label: "Daily" },
-                        { value: "weekday", label: "Weekdays" },
-                        { value: "weekly", label: "Weekly on " + Qt.formatDate(day, "dddd") },
-                        { value: "monthly", label: "Monthly on day " + day.getDate() },
-                        { value: "yearly", label: "Yearly on " + Qt.formatDate(day, "MMM d") },
-                        { value: "custom", label: "Custom…" }
-                      ]
-                      onChanged: function(value) {
-                        root.selectPreset(value)
-                        presetPicker.value = Qt.binding(function() { return root.customRepeat ? "custom" : root.createRecurrence.freq })
-                      }
-                    }
-                    Row {
-                      visible: root.customRepeat
-                      spacing: Style.space(6)
-                      FieldLabel { anchors.verticalCenter: parent.verticalCenter; text: "Every" }
-                      NumberField {
-                        id: intervalField
-                        maximum: 30
-                        number: root.createRecurrence.interval
-                        onChanged: function(n) { root.patchRecurrence({ interval: n }) }
-                      }
-                      Dropdown {
-                        id: recurrenceFrequencyDropdown
-                        width: Style.space(140)
-                        showLabel: false
-                        value: root.createRecurrence.freq
-                        options: ["daily", "weekly", "weekday", "monthly", "yearly"].map(function(freq, i) {
-                          var units = ["day", "week", "week (M–F)", "month", "year"]
-                          return { value: freq, label: i === 2 ? (root.createRecurrence.interval === 1 ? "week (M–F)" : "weeks (M–F)")
-                            : units[i] + (root.createRecurrence.interval === 1 ? "" : "s") }
-                        })
-                        onChanged: function(value) {
-                          root.setRecurrenceFreq(value)
-                          root.restoreRecurrenceDropdownBinding(recurrenceFrequencyDropdown, "freq")
-                        }
-                      }
-                    }
-                  }
-                  Column {
-                    visible: root.customRepeat
-                    width: parent.width
-                    spacing: Style.space(6)
-                    Row {
-                      visible: root.createRecurrence.freq === "monthly"
-                      spacing: Style.space(6)
-                      Dropdown {
-                        id: recurrenceMonthlyModeDropdown
-                        width: Style.space(110)
-                        showLabel: false
-                        value: root.createRecurrence.monthlyMode
-                        options: [
-                          { value: "bymonthday", label: "On day" },
-                          { value: "byday", label: "On the" }
-                        ]
-                        foreground: Commons.Color.foreground
-                        background: Commons.Color.popups.background
-                        onChanged: function(value) {
-                          root.patchRecurrence({ monthlyMode: value })
-                          root.restoreRecurrenceDropdownBinding(recurrenceMonthlyModeDropdown, "monthlyMode")
-                        }
-                      }
-                      Dropdown {
-                        id: recurrenceMonthlyDayDropdown
-                        visible: root.createRecurrence.monthlyMode !== "byday"
-                        width: Style.space(72)
-                        showLabel: false
-                        value: String(root.createRecurrence.monthDay)
-                        options: Model.monthDayOptions()
-                        foreground: Commons.Color.foreground
-                        background: Commons.Color.popups.background
-                        onChanged: function(value) {
-                          root.patchRecurrence({ monthDay: parseInt(value, 10) || 1 })
-                          root.restoreRecurrenceDropdownBinding(recurrenceMonthlyDayDropdown, "monthDay")
-                        }
-                      }
-                      Dropdown {
-                        id: recurrenceMonthlyOrdinalDropdown
-                        visible: root.createRecurrence.monthlyMode === "byday"
-                        width: Style.space(110)
-                        showLabel: false
-                        value: String(root.createRecurrence.bysetpos)
-                        options: Model.ordinalOptions()
-                        foreground: Commons.Color.foreground
-                        background: Commons.Color.popups.background
-                        onChanged: function(value) {
-                          root.patchRecurrence({ bysetpos: parseInt(value, 10) || 1 })
-                          root.restoreRecurrenceDropdownBinding(recurrenceMonthlyOrdinalDropdown, "bysetpos")
-                        }
-                      }
-                      Dropdown {
-                        id: recurrenceMonthlyWeekdayDropdown
-                        visible: root.createRecurrence.monthlyMode === "byday"
-                        width: Style.space(130)
-                        showLabel: false
-                        value: String(root.createRecurrence.weekday)
-                        options: Model.weekdayNameOptions()
-                        foreground: Commons.Color.foreground
-                        background: Commons.Color.popups.background
-                        onChanged: function(value) {
-                          root.patchRecurrence({ weekday: parseInt(value, 10) || 0 })
-                          root.restoreRecurrenceDropdownBinding(recurrenceMonthlyWeekdayDropdown, "weekday")
-                        }
-                      }
-                    }
-
-                    Row {
-                      visible: root.createRecurrence.freq === "yearly"
-                      spacing: Style.space(6)
-                      Dropdown {
-                        id: recurrenceYearlyModeDropdown
-                        width: Style.space(110)
-                        showLabel: false
-                        value: root.createRecurrence.yearlyMode
-                        options: [
-                          { value: "bymonthday", label: "On" },
-                          { value: "byday", label: "On the" }
-                        ]
-                        foreground: Commons.Color.foreground
-                        background: Commons.Color.popups.background
-                        onChanged: function(value) {
-                          root.patchRecurrence({ yearlyMode: value })
-                          root.restoreRecurrenceDropdownBinding(recurrenceYearlyModeDropdown, "yearlyMode")
-                        }
-                      }
-                      Dropdown {
-                        id: recurrenceYearlyOrdinalDropdown
-                        visible: root.createRecurrence.yearlyMode === "byday"
-                        width: Style.space(110)
-                        showLabel: false
-                        value: String(root.createRecurrence.bysetpos)
-                        options: Model.ordinalOptions()
-                        foreground: Commons.Color.foreground
-                        background: Commons.Color.popups.background
-                        onChanged: function(value) {
-                          root.patchRecurrence({ bysetpos: parseInt(value, 10) || 1 })
-                          root.restoreRecurrenceDropdownBinding(recurrenceYearlyOrdinalDropdown, "bysetpos")
-                        }
-                      }
-                      Dropdown {
-                        id: recurrenceYearlyWeekdayDropdown
-                        visible: root.createRecurrence.yearlyMode === "byday"
-                        width: Style.space(130)
-                        showLabel: false
-                        value: String(root.createRecurrence.weekday)
-                        options: Model.weekdayNameOptions()
-                        foreground: Commons.Color.foreground
-                        background: Commons.Color.popups.background
-                        onChanged: function(value) {
-                          root.patchRecurrence({ weekday: parseInt(value, 10) || 0 })
-                          root.restoreRecurrenceDropdownBinding(recurrenceYearlyWeekdayDropdown, "weekday")
-                        }
-                      }
-                      Dropdown {
-                        id: recurrenceYearlyMonthDropdown
-                        width: Style.space(130)
-                        showLabel: false
-                        value: String(root.createRecurrence.month)
-                        options: Model.monthNameOptions()
-                        foreground: Commons.Color.foreground
-                        background: Commons.Color.popups.background
-                        onChanged: function(value) {
-                          root.patchRecurrence({ month: parseInt(value, 10) || 1 })
-                          root.restoreRecurrenceDropdownBinding(recurrenceYearlyMonthDropdown, "month")
-                        }
-                      }
-                      Dropdown {
-                        id: recurrenceYearlyDayDropdown
-                        visible: root.createRecurrence.yearlyMode !== "byday"
-                        width: Style.space(72)
-                        showLabel: false
-                        value: String(root.createRecurrence.monthDay)
-                        options: Model.monthDayOptions()
-                        foreground: Commons.Color.foreground
-                        background: Commons.Color.popups.background
-                        onChanged: function(value) {
-                          root.patchRecurrence({ monthDay: parseInt(value, 10) || 1 })
-                          root.restoreRecurrenceDropdownBinding(recurrenceYearlyDayDropdown, "monthDay")
-                        }
-                      }
-                    }
-
-                    Row {
-                      visible: root.createRecurrence.freq === "weekly" || root.createRecurrence.freq === "weekday"
-                      spacing: Style.space(4)
-                      Repeater {
-                        model: Model.weekdayOrder(root.weekStart)
-                        FormButton {
-                          required property int modelData
-                          text: root.weekdayLabel(modelData)
-                          selected: root.createRecurrence.weekdays[modelData] === true
-                          onClicked: root.toggleRecurrenceWeekday(modelData)
-                        }
-                      }
-                    }
-                    Row {
-                      spacing: Style.space(6)
-                      FieldLabel { anchors.verticalCenter: parent.verticalCenter; text: "Ends" }
-                      Dropdown {
-                        id: recurrenceEndDropdown
-                        width: Style.space(120)
-                        showLabel: false
-                        value: root.createRecurrence.end
-                        options: [
-                          { value: "never", label: "Never" },
-                          { value: "until", label: "On date" },
-                          { value: "count", label: "After" }
-                        ]
-                        onChanged: function(value) {
-                          root.patchRecurrence({ end: value })
-                          root.restoreRecurrenceDropdownBinding(recurrenceEndDropdown, "end")
-                        }
-                      }
-                      DatePicker {
-                        visible: root.createRecurrence.end === "until"
-                        showLabel: false
-                        value: root.createRecurrence.until || root.createDateKey
-                        onChanged: function(value) { root.patchRecurrence({ until: value }) }
-                      }
-                      NumberField {
-                        id: countField
-                        visible: root.createRecurrence.end === "count"
-                        number: root.createRecurrence.count
-                        maximum: 730
-                        onChanged: function(n) { root.patchRecurrence({ count: n }) }
-                      }
-                      FieldLabel {
-                        visible: countField.visible
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "times (1–730)"
-                        font.bold: false
-                      }
-                    }
-                  }
-                  PopupLabel {
-                    visible: root.createRecurrence.freq !== "never" && !root.repeatError
-                    text: "Starts  " + root.preview.dates.map(function(key) {
-                      return Qt.formatDate(Model.dateFromKey(key), "ddd, MMM d, yyyy")
-                    }).join("   ·   ")
-                    font.pixelSize: Style.font.bodySmall
-                  }
-                  FormWarning { id: repeatWarning; text: root.repeatError }
-                }
-                PopupLabel {
-                  visible: !root.repeatOpen && root.createRecurrence.freq !== "never"
-                  text: root.repeatError || Model.summarizeRecurrence(root.createRecurrence, root.firstKey)
-                  color: root.repeatError ? Commons.Color.urgent : Commons.Color.foreground
-                  font.pixelSize: Style.font.bodySmall
-                }
-                TextField {
-                  id: locationField
-                  visible: root.locationOpen
-                  width: parent.width
-                  placeholderText: "Add location"
-                  Accessible.name: "Location"
-                }
-                TextField {
-                  id: meetingField
-                  visible: root.meetingOpen
-                  width: parent.width
-                  text: root.createMeetingUrl
-                  placeholderText: "Paste a Zoom, Google Meet, or Teams link"
-                  Accessible.name: "Meeting link"
-                  onTextEdited: root.createMeetingUrl = text
-                }
-                FormWarning {
-                  text: "Paste a Zoom, Google Meet, or Teams link."
-                  visible: root.meetingOpen && root.invalidMeeting && (root.validateDraft || !meetingField.activeFocus)
-                }
-                FormWarning { text: root.createError }
-                ActionFooter {
-                  controlHeight: Math.max(createActions.implicitHeight, optionalActions.implicitHeight)
-                  Flow {
-                    id: optionalActions
-                    anchors.bottom: parent.bottom
-                    width: Math.max(0, parent.width - createActions.width - Style.space(8))
-                    spacing: Style.space(6)
-                    FormButton {
-                      id: repeatButton
-                      visible: !root.editingEvent
-                      text: "Repeat"
-                      selected: root.repeatOpen || root.createRecurrence.freq !== "never"
-                      onClicked: {
-                        root.repeatOpen = !root.repeatOpen
-                        if (root.repeatOpen) Qt.callLater(function() {
-                          if (presetPicker.visible) {
-                            presetPicker.nextItemInFocusChain(true).forceActiveFocus()
-                            presetPicker.open()
-                          }
-                        })
-                      }
-                    }
-                    FormButton {
-                      text: "Location"
-                      selected: root.locationOpen || locationField.text !== ""
-                      onClicked: {
-                        root.locationOpen = !root.locationOpen
-                        if (root.locationOpen) locationField.forceActiveFocus()
-                      }
-                    }
-                    FormButton {
-                      text: "Meeting link"
-                      selected: root.meetingOpen || root.createMeetingUrl !== ""
-                      onClicked: {
-                        root.meetingOpen = !root.meetingOpen
-                        if (root.meetingOpen) meetingField.forceActiveFocus()
-                      }
-                    }
-                    FormButton {
-                      visible: !root.createAllDay && !root.createEndKey && (!root.timing || root.timing.endKey === root.firstKey)
-                      id: endDateButton
-                      text: "End date"
-                      onClicked: {
-                        root.createEndKey = root.createDateKey
-                        Qt.callLater(endDate.open)
-                      }
-                    }
-                  }
-                  Row {
-                    id: createActions
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    spacing: Style.space(8)
-                    Button {
-                      text: root.draftChanged ? "Discard draft" : "Cancel"
-                      focusable: true
-                      onClicked: root.cancelCreatingEvent()
-                    }
-                    Button {
-                      text: root.saveFailed ? "Retry" : root.editingEvent ? "Save changes" : "Create event"
-                      tooltipText: "Ctrl+Enter"
-                      selected: true
-                      focusable: true
-                      enabled: !root.writeBusy
-                      onClicked: root.commitCreatingEvent()
-                    }
-                  }
-                }
-              }
-            }
-
-            Text {
-              visible: !root.showingSettings && calendarService && calendarService.status === "error" && !root.compactEds
-                && !(root.saveFailed && calendarService.errorMessage === root.createError)
-              width: parent.width
-              text: calendarService ? calendarService.errorMessage : ""
-              textFormat: Text.PlainText
-              color: Commons.Color.urgent
-              wrapMode: Text.WordWrap
-              font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            }
-
-            Text {
-              visible: !root.showingSettings && root.edsLoading
-              width: parent.width
-              text: "Starting Evolution Data Server…"
-              color: root.secondaryText
-              wrapMode: Text.WordWrap
-              font.family: root.bar ? root.bar.fontFamily : Style.font.family
-              font.pixelSize: Style.font.body
-            }
-
-            Column {
-              visible: !root.showingSettings && root.edsStuck
-              width: parent.width
-              spacing: Style.space(12)
-              Text {
-                width: parent.width
-                text: calendarService ? calendarService.errorMessage : "Couldn't start Evolution Data Server. Try Sync."
-                color: Commons.Color.urgent
-                wrapMode: Text.WordWrap
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.pixelSize: Style.font.body
-              }
-              Button {
-                text: "Sync"
-                bordered: true
-                onClicked: root.refresh(true)
-              }
-            }
-
             Item {
-              visible: !root.showingSettings && root.needsEdsInstall
+              visible: !!root.needsEdsInstall
               width: parent.width
               height: Math.max(edsMissingText.implicitHeight, edsInstallActions.height)
 
@@ -1942,12 +1392,12 @@ Panel {
             }
 
             Row {
-              visible: !root.showingSettings && !root.compactEds
+              visible: !root.compactEds
               width: parent.width
               spacing: Style.space(12)
               Item {
-                width: dayPanel.visible ? parent.width - dayPanel.width - parent.spacing : parent.width
-                height: root.viewMode === "month" ? monthViewRoot.height : timeGridRoot.height
+                width: parent.width - (dayPanel.visible ? (dayPanel.width + parent.spacing) * root.sidebarShare : 0)
+                height: root.viewMode === "month" ? monthViewRoot.implicitHeight : Math.max(calendarScroll.height, Style.space(320))
                 MonthView {
                   id: monthViewRoot
                   visible: root.viewMode === "month"
@@ -1956,17 +1406,543 @@ Panel {
                 TimeGridView {
                   id: timeGridRoot
                   visible: root.viewMode !== "month"
-                  width: parent.width
+                  anchors.fill: parent
                 }
               }
               DayPanel {
                 id: dayPanel
-                visible: root.showDayPanel && keyCatcher.width >= Style.space(930) && !navigation.stacked
+                visible: root.sidebarShare > 0 && keyCatcher.width >= Style.space(690 + 240 * root.sidebarShare) && !navigation.stacked
                 width: Style.space(250)
                 height: parent.children[0].height
               }
             }
           }
+        }
+      }
+
+      FormSheet {
+        id: editorSheet
+        visible: root.creatingEvent && !root.showingSettings && !root.compactEds
+        Keys.onEscapePressed: root.hideEditor()
+        x: calendarColumn.x
+        y: calendarScroll.y
+        width: calendarColumn.width
+        maximumHeight: keyCatcher.height - y
+        problem: root.draftProblem !== ""
+        status: root.draftProblem
+          || (root.editingSeries ? "Changes apply to every occurrence. The first date and repeat rule stay the same."
+            : !root.repeatOpen && root.createRecurrence.freq !== "never" ? Model.summarizeRecurrence(root.createRecurrence, root.firstKey)
+            : "Ctrl+Enter to save  ·  Esc to close")
+        actionHeight: Math.max(createActions.implicitHeight, optionalActions.implicitHeight)
+
+        Item {
+          width: parent.width
+          height: Style.spacing.controlHeight
+          PopupLabel {
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - calendarPicker.width - Style.space(12)
+            font.bold: true
+            text: !root.editingEvent ? "New event" : !root.eventIsRecurring(root.editingEvent)
+              ? "Edit event" : root.editScope === "all" ? "Edit entire series" : "Edit this occurrence"
+          }
+          Row {
+            id: calendarPicker
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(8)
+            Rectangle {
+              width: Style.space(10)
+              height: width
+              radius: width / 2
+              anchors.verticalCenter: parent.verticalCenter
+              color: root.eventColor({ calendarId: root.createCalendarId })
+            }
+            Dropdown {
+              id: createCalendarDropdown
+              width: Math.min(editorSheet.width * 0.48, Style.space(300))
+              showLabel: false
+              value: root.createCalendarId
+              options: root.writableCalendarOptions()
+              visible: options.length > 1
+              onChanged: function(value) {
+                root.createCalendarId = value
+                createCalendarDropdown.value = Qt.binding(function() { return root.createCalendarId })
+              }
+            }
+            FieldLabel {
+              visible: !createCalendarDropdown.visible
+              text: createCalendarDropdown.currentLabel() || "No writable calendar"
+              textFormat: Text.PlainText
+              font.pixelSize: Style.font.bodySmall
+              font.bold: false
+              width: Math.min(implicitWidth, createCalendarDropdown.width)
+              elide: Text.ElideRight
+            }
+          }
+        }
+        TextField {
+          id: titleField
+          width: parent.width
+          placeholderText: "Add title"
+          onAccepted: root.commitCreatingEvent()
+        }
+        Item {
+          width: parent.width
+          height: scheduleFields.height
+          Flow {
+            id: scheduleFields
+            width: parent.width - allDayField.width - spacing
+            spacing: Style.space(8)
+            DatePicker {
+              id: startDate
+              label: root.editingSeries ? "Occurrence" : "Date"
+              enabled: !root.editingSeries
+              value: root.createDateKey
+              onChanged: function(value) { root.setCreateDate(value) }
+            }
+            TimePicker {
+              id: startTime
+              visible: !root.createAllDay
+              label: "Start"
+              value: root.createStartTime
+              onChanged: function(value) { root.changeStart(value) }
+            }
+            TimePicker {
+              id: endTime
+              visible: !root.createAllDay
+              label: "End"
+              value: root.createEndTime
+              allowMidnight: true
+              onChanged: function(value) { root.changeEnd(value) }
+            }
+            DatePicker {
+              id: endDate
+              visible: !root.createAllDay && (!!root.createEndKey || (!!root.timing && root.timing.endKey !== root.firstKey))
+              label: root.timing?.endKey === Model.nextDateKey(root.firstKey) ? "Next day" : "End date"
+              onClosed: {
+                if (root.createEndKey === root.createDateKey) root.createEndKey = ""
+                if (!root.createEndKey && endDateButton.visible) endDateButton.forceActiveFocus()
+              }
+              value: root.createEndKey || Model.nextDateKey(root.createDateKey)
+              onChanged: function(value) {
+                root.endAdjusted = true
+                root.createEndKey = value === root.createDateKey ? "" : value
+              }
+            }
+            DatePicker {
+              visible: root.createAllDay
+              label: "Through"
+              value: root.createThroughKey
+              onChanged: function(value) { root.createThroughKey = value }
+            }
+            Column {
+              visible: !root.createAllDay
+              spacing: Style.space(4)
+              FieldLabel { text: "Duration" }
+              FieldLabel {
+                height: Style.spacing.controlHeight
+                verticalAlignment: Text.AlignVCenter
+                text: root.timing ? Model.durationLabel(root.timing.minutes) : "–"
+                font.pixelSize: Style.font.bodySmall
+                font.bold: false
+              }
+            }
+          }
+          // Held at the right edge so it stays under the pointer as the fields change.
+          Column {
+            id: allDayField
+            anchors.right: parent.right
+            spacing: Style.space(4)
+            FieldLabel { text: "All day" }
+            FormSwitch {
+              id: allDay
+              accessibleName: "All day"
+              height: Style.spacing.controlHeight
+              checked: root.createAllDay
+              onToggled: root.createAllDay = !root.createAllDay
+            }
+          }
+        }
+
+        Column {
+          id: repeatSection
+          visible: !root.editingEvent && root.repeatOpen
+          width: parent.width
+          spacing: Style.space(6)
+          Flow {
+            width: parent.width
+            spacing: Style.space(8)
+            Dropdown {
+              id: presetPicker
+              width: Style.space(260)
+              showLabel: false
+              value: root.customRepeat ? "custom" : root.createRecurrence.freq
+              readonly property date day: Model.dateFromKey(root.createDateKey)
+              options: [
+                { value: "never", label: "Does not repeat" },
+                { value: "daily", label: "Daily" },
+                { value: "weekday", label: "Weekdays" },
+                { value: "weekly", label: "Weekly on " + Qt.formatDate(day, "dddd") },
+                { value: "monthly", label: "Monthly on day " + day.getDate() },
+                { value: "yearly", label: "Yearly on " + Qt.formatDate(day, "MMM d") },
+                { value: "custom", label: "Custom…" }
+              ]
+              onChanged: function(value) {
+                root.selectPreset(value)
+                presetPicker.value = Qt.binding(function() { return root.customRepeat ? "custom" : root.createRecurrence.freq })
+              }
+            }
+            Row {
+              visible: root.customRepeat
+              spacing: Style.space(6)
+              FieldLabel { anchors.verticalCenter: parent.verticalCenter; text: "Every" }
+              NumberField {
+                id: intervalField
+                maximum: 30
+                number: root.createRecurrence.interval
+                onChanged: function(n) { root.patchRecurrence({ interval: n }) }
+              }
+              Dropdown {
+                id: recurrenceFrequencyDropdown
+                width: Style.space(140)
+                showLabel: false
+                value: root.createRecurrence.freq
+                options: ["daily", "weekly", "weekday", "monthly", "yearly"].map(function(freq, i) {
+                  var units = ["day", "week", "week (M–F)", "month", "year"]
+                  return { value: freq, label: i === 2 ? (root.createRecurrence.interval === 1 ? "week (M–F)" : "weeks (M–F)")
+                    : units[i] + (root.createRecurrence.interval === 1 ? "" : "s") }
+                })
+                onChanged: function(value) {
+                  root.setRecurrenceFreq(value)
+                  root.restoreRecurrenceDropdownBinding(recurrenceFrequencyDropdown, "freq")
+                }
+              }
+            }
+          }
+          Column {
+            visible: root.customRepeat
+            width: parent.width
+            spacing: Style.space(6)
+            Row {
+              visible: root.createRecurrence.freq === "monthly"
+              spacing: Style.space(6)
+              Dropdown {
+                id: recurrenceMonthlyModeDropdown
+                width: Style.space(110)
+                showLabel: false
+                value: root.createRecurrence.monthlyMode
+                options: [
+                  { value: "bymonthday", label: "On day" },
+                  { value: "byday", label: "On the" }
+                ]
+                foreground: Commons.Color.foreground
+                background: Commons.Color.popups.background
+                onChanged: function(value) {
+                  root.patchRecurrence({ monthlyMode: value })
+                  root.restoreRecurrenceDropdownBinding(recurrenceMonthlyModeDropdown, "monthlyMode")
+                }
+              }
+              Dropdown {
+                id: recurrenceMonthlyDayDropdown
+                visible: root.createRecurrence.monthlyMode !== "byday"
+                width: Style.space(72)
+                showLabel: false
+                value: String(root.createRecurrence.monthDay)
+                options: Model.monthDayOptions()
+                foreground: Commons.Color.foreground
+                background: Commons.Color.popups.background
+                onChanged: function(value) {
+                  root.patchRecurrence({ monthDay: parseInt(value, 10) || 1 })
+                  root.restoreRecurrenceDropdownBinding(recurrenceMonthlyDayDropdown, "monthDay")
+                }
+              }
+              Dropdown {
+                id: recurrenceMonthlyOrdinalDropdown
+                visible: root.createRecurrence.monthlyMode === "byday"
+                width: Style.space(110)
+                showLabel: false
+                value: String(root.createRecurrence.bysetpos)
+                options: Model.ordinalOptions()
+                foreground: Commons.Color.foreground
+                background: Commons.Color.popups.background
+                onChanged: function(value) {
+                  root.patchRecurrence({ bysetpos: parseInt(value, 10) || 1 })
+                  root.restoreRecurrenceDropdownBinding(recurrenceMonthlyOrdinalDropdown, "bysetpos")
+                }
+              }
+              Dropdown {
+                id: recurrenceMonthlyWeekdayDropdown
+                visible: root.createRecurrence.monthlyMode === "byday"
+                width: Style.space(130)
+                showLabel: false
+                value: String(root.createRecurrence.weekday)
+                options: Model.weekdayNameOptions()
+                foreground: Commons.Color.foreground
+                background: Commons.Color.popups.background
+                onChanged: function(value) {
+                  root.patchRecurrence({ weekday: parseInt(value, 10) || 0 })
+                  root.restoreRecurrenceDropdownBinding(recurrenceMonthlyWeekdayDropdown, "weekday")
+                }
+              }
+            }
+            Row {
+              visible: root.createRecurrence.freq === "yearly"
+              spacing: Style.space(6)
+              Dropdown {
+                id: recurrenceYearlyModeDropdown
+                width: Style.space(110)
+                showLabel: false
+                value: root.createRecurrence.yearlyMode
+                options: [
+                  { value: "bymonthday", label: "On" },
+                  { value: "byday", label: "On the" }
+                ]
+                foreground: Commons.Color.foreground
+                background: Commons.Color.popups.background
+                onChanged: function(value) {
+                  root.patchRecurrence({ yearlyMode: value })
+                  root.restoreRecurrenceDropdownBinding(recurrenceYearlyModeDropdown, "yearlyMode")
+                }
+              }
+              Dropdown {
+                id: recurrenceYearlyOrdinalDropdown
+                visible: root.createRecurrence.yearlyMode === "byday"
+                width: Style.space(110)
+                showLabel: false
+                value: String(root.createRecurrence.bysetpos)
+                options: Model.ordinalOptions()
+                foreground: Commons.Color.foreground
+                background: Commons.Color.popups.background
+                onChanged: function(value) {
+                  root.patchRecurrence({ bysetpos: parseInt(value, 10) || 1 })
+                  root.restoreRecurrenceDropdownBinding(recurrenceYearlyOrdinalDropdown, "bysetpos")
+                }
+              }
+              Dropdown {
+                id: recurrenceYearlyWeekdayDropdown
+                visible: root.createRecurrence.yearlyMode === "byday"
+                width: Style.space(130)
+                showLabel: false
+                value: String(root.createRecurrence.weekday)
+                options: Model.weekdayNameOptions()
+                foreground: Commons.Color.foreground
+                background: Commons.Color.popups.background
+                onChanged: function(value) {
+                  root.patchRecurrence({ weekday: parseInt(value, 10) || 0 })
+                  root.restoreRecurrenceDropdownBinding(recurrenceYearlyWeekdayDropdown, "weekday")
+                }
+              }
+              Dropdown {
+                id: recurrenceYearlyMonthDropdown
+                width: Style.space(130)
+                showLabel: false
+                value: String(root.createRecurrence.month)
+                options: Model.monthNameOptions()
+                foreground: Commons.Color.foreground
+                background: Commons.Color.popups.background
+                onChanged: function(value) {
+                  root.patchRecurrence({ month: parseInt(value, 10) || 1 })
+                  root.restoreRecurrenceDropdownBinding(recurrenceYearlyMonthDropdown, "month")
+                }
+              }
+              Dropdown {
+                id: recurrenceYearlyDayDropdown
+                visible: root.createRecurrence.yearlyMode !== "byday"
+                width: Style.space(72)
+                showLabel: false
+                value: String(root.createRecurrence.monthDay)
+                options: Model.monthDayOptions()
+                foreground: Commons.Color.foreground
+                background: Commons.Color.popups.background
+                onChanged: function(value) {
+                  root.patchRecurrence({ monthDay: parseInt(value, 10) || 1 })
+                  root.restoreRecurrenceDropdownBinding(recurrenceYearlyDayDropdown, "monthDay")
+                }
+              }
+            }
+            Row {
+              visible: root.createRecurrence.freq === "weekly" || root.createRecurrence.freq === "weekday"
+              spacing: Style.space(4)
+              Repeater {
+                model: Model.weekdayOrder(root.weekStart)
+                FormButton {
+                  required property int modelData
+                  text: root.weekdayLabel(modelData)
+                  selected: root.createRecurrence.weekdays[modelData] === true
+                  onClicked: root.toggleRecurrenceWeekday(modelData)
+                }
+              }
+            }
+            Row {
+              spacing: Style.space(6)
+              FieldLabel { anchors.verticalCenter: parent.verticalCenter; text: "Ends" }
+              Dropdown {
+                id: recurrenceEndDropdown
+                width: Style.space(120)
+                showLabel: false
+                value: root.createRecurrence.end
+                options: [
+                  { value: "never", label: "Never" },
+                  { value: "until", label: "On date" },
+                  { value: "count", label: "After" }
+                ]
+                onChanged: function(value) {
+                  root.patchRecurrence({ end: value })
+                  root.restoreRecurrenceDropdownBinding(recurrenceEndDropdown, "end")
+                }
+              }
+              DatePicker {
+                visible: root.createRecurrence.end === "until"
+                showLabel: false
+                value: root.createRecurrence.until || root.createDateKey
+                onChanged: function(value) { root.patchRecurrence({ until: value }) }
+              }
+              NumberField {
+                id: countField
+                visible: root.createRecurrence.end === "count"
+                number: root.createRecurrence.count
+                maximum: 730
+                onChanged: function(n) { root.patchRecurrence({ count: n }) }
+              }
+              FieldLabel {
+                visible: countField.visible
+                anchors.verticalCenter: parent.verticalCenter
+                text: "times (1–730)"
+                font.bold: false
+              }
+            }
+          }
+          PopupLabel {
+            text: root.createRecurrence.freq === "never" || root.repeatError ? " " : "Starts  " + root.preview.dates.map(function(key) {
+              return Qt.formatDate(Model.dateFromKey(key), "ddd, MMM d, yyyy")
+            }).join("   ·   ")
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+        TextField {
+          id: locationField
+          visible: root.locationOpen
+          width: parent.width
+          placeholderText: "Add location"
+          Accessible.name: "Location"
+        }
+        TextField {
+          id: meetingField
+          visible: root.meetingOpen
+          width: parent.width
+          text: root.createMeetingUrl
+          placeholderText: "Paste a Zoom, Google Meet, or Teams link"
+          Accessible.name: "Meeting link"
+          onTextEdited: root.createMeetingUrl = text
+        }
+        actions: Item {
+          anchors.fill: parent
+          Flow {
+            id: optionalActions
+            anchors.bottom: parent.bottom
+            width: Math.max(0, parent.width - createActions.width - Style.space(8))
+            spacing: Style.space(6)
+            FormButton {
+              id: repeatButton
+              visible: !root.editingEvent
+              text: "Repeat"
+              selected: root.repeatOpen || root.createRecurrence.freq !== "never"
+              onClicked: {
+                root.repeatOpen = !root.repeatOpen
+                if (root.repeatOpen) Qt.callLater(function() {
+                  if (presetPicker.visible) {
+                    presetPicker.nextItemInFocusChain(true).forceActiveFocus()
+                    presetPicker.open()
+                  }
+                })
+              }
+            }
+            FormButton {
+              text: "Location"
+              selected: root.locationOpen || locationField.text !== ""
+              onClicked: {
+                root.locationOpen = !root.locationOpen
+                if (root.locationOpen) locationField.forceActiveFocus()
+              }
+            }
+            FormButton {
+              text: "Meeting link"
+              selected: root.meetingOpen || root.createMeetingUrl !== ""
+              onClicked: {
+                root.meetingOpen = !root.meetingOpen
+                if (root.meetingOpen) meetingField.forceActiveFocus()
+              }
+            }
+            FormButton {
+              visible: !root.createAllDay && !root.createEndKey && (!root.timing || root.timing.endKey === root.firstKey)
+              id: endDateButton
+              text: "End date"
+              onClicked: {
+                root.createEndKey = root.createDateKey
+                Qt.callLater(endDate.open)
+              }
+            }
+          }
+          Row {
+            id: createActions
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            spacing: Style.space(8)
+            SteadyButton {
+              labels: ["Discard draft", "Cancel"]
+              text: root.draftChanged ? "Discard draft" : "Cancel"
+              focusable: true
+              onClicked: root.cancelCreatingEvent()
+            }
+            SteadyButton {
+              labels: root.editingEvent ? ["Save changes", "Retry"] : ["Create event", "Retry"]
+              text: root.saveFailed ? "Retry" : root.editingEvent ? "Save changes" : "Create event"
+              tooltipText: "Ctrl+Enter"
+              selected: true
+              focusable: true
+              enabled: !root.writeBusy
+              onClicked: root.commitCreatingEvent()
+            }
+          }
+        }
+      }
+
+      SettingsPage {
+        id: preferences
+        visible: root.showingSettings
+        anchors.fill: parent
+      }
+
+      Rectangle {
+        visible: root.notice !== "" && !root.showingSettings
+        z: 3
+        x: calendarColumn.x
+        y: parent.height - height
+        width: calendarColumn.width
+        height: Math.max(noticeText.height, dismissNotice.height) + Style.space(12)
+        radius: Style.cornerRadius
+        color: root.surface
+        border.color: Commons.Color.urgent
+        border.width: 1
+        MouseArea { anchors.fill: parent; hoverEnabled: true }
+        PopupLabel {
+          id: noticeText
+          x: Style.space(10)
+          anchors.verticalCenter: parent.verticalCenter
+          width: parent.width - dismissNotice.width - Style.space(28)
+          text: root.notice
+          maximumLineCount: 4
+          elide: Text.ElideRight
+          color: Model.contrastingForeground(root.surface, Commons.Color.urgent, Commons.Color.foreground)
+          font.pixelSize: Style.font.bodySmall
+        }
+        Button {
+          id: dismissNotice
+          anchors.right: parent.right
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Dismiss"
+          onClicked: root.dismissedNotice = root.notice
         }
       }
 
@@ -2237,82 +2213,90 @@ Panel {
                 return line && lines.indexOf(line) === i
               }).join("\n")
           }
-          Flow {
+          // Both sets of actions share one slot, so choosing a scope never moves the popup.
+          Item {
             width: parent.width
-            spacing: Style.space(6)
-            visible: eventMenu.actionMode === ""
-            Button {
-              visible: !!eventMenu.meeting.url
-              text: "Join " + Model.meetingProviderLabel(eventMenu.meeting.provider)
-              focusable: true
-              selected: true
-              onClicked: root.joinEvent(eventMenu.entry)
+            height: Math.max(mainActions.implicitHeight, scopeActions.implicitHeight)
+            Flow {
+              id: mainActions
+              width: parent.width
+              spacing: Style.space(6)
+              visible: eventMenu.actionMode === ""
+              Button {
+                visible: !!eventMenu.meeting.url
+                text: "Join " + Model.meetingProviderLabel(eventMenu.meeting.provider)
+                focusable: true
+                selected: true
+                onClicked: root.joinEvent(eventMenu.entry)
+              }
+              Button {
+                id: editButton
+                visible: eventMenu.editable
+                enabled: !root.writeBusy
+                text: eventMenu.series ? "Edit…" : "Edit"
+                focusable: true
+                selected: !eventMenu.meeting.url
+                onClicked: eventMenu.series ? eventMenu.showActions("edit") : eventMenu.edit("this")
+              }
+              SteadyButton {
+                id: copyButton
+                labels: ["Copy details", "Copied"]
+                text: eventMenu.copied ? "Copied" : "Copy details"
+                focusable: true
+                bordered: true
+                onClicked: { copyBuffer.selectAll(); copyBuffer.copy(); copyBuffer.deselect(); eventMenu.copied = true }
+              }
+              Button {
+                visible: eventMenu.editable
+                enabled: !root.writeBusy
+                text: "More…"
+                focusable: true
+                onClicked: eventMenu.showActions("more")
+              }
+              Button { text: agenda.visible ? "Back" : "Close"; focusable: true; onClicked: root.closeEventMenu() }
             }
-            Button {
-              id: editButton
-              visible: eventMenu.editable
-              enabled: !root.writeBusy
-              text: eventMenu.series ? "Edit…" : "Edit"
-              focusable: true
-              selected: !eventMenu.meeting.url
-              onClicked: eventMenu.series ? eventMenu.showActions("edit") : eventMenu.edit("this")
+            Flow {
+              id: scopeActions
+              width: parent.width
+              visible: eventMenu.editable && eventMenu.actionMode !== ""
+              spacing: Style.space(6)
+              Keys.onEscapePressed: eventMenu.showActions("")
+              Button {
+                id: editInstance
+                visible: eventMenu.instance && eventMenu.actionMode === "edit"
+                enabled: !root.writeBusy
+                text: "This occurrence"
+                focusable: true
+                bordered: true
+                onClicked: eventMenu.edit("this")
+              }
+              Button {
+                id: editSeries
+                visible: eventMenu.actionMode === "edit"
+                enabled: !root.writeBusy
+                text: "Entire series"
+                focusable: true
+                bordered: true
+                onClicked: eventMenu.edit("all")
+              }
+              Button {
+                visible: eventMenu.instance && eventMenu.actionMode === "more"
+                enabled: !root.writeBusy
+                text: eventMenu.series ? "Delete this occurrence" : "Delete event"
+                focusable: true
+                foreground: Commons.Color.urgent
+                onClicked: root.requestEventRemoval(eventMenu.entry, "this")
+              }
+              Button {
+                visible: eventMenu.series && eventMenu.actionMode === "more"
+                enabled: !root.writeBusy
+                text: "Delete series"
+                focusable: true
+                foreground: Commons.Color.urgent
+                onClicked: root.requestEventRemoval(eventMenu.entry, "all")
+              }
+              Button { id: backButton; text: "Back"; focusable: true; onClicked: eventMenu.showActions("") }
             }
-            Button {
-              id: copyButton
-              text: eventMenu.copied ? "Copied" : "Copy details"
-              focusable: true
-              bordered: true
-              onClicked: { copyBuffer.selectAll(); copyBuffer.copy(); copyBuffer.deselect(); eventMenu.copied = true }
-            }
-            Button {
-              visible: eventMenu.editable
-              enabled: !root.writeBusy
-              text: "More…"
-              focusable: true
-              onClicked: eventMenu.showActions("more")
-            }
-            Button { text: agenda.visible ? "Back" : "Close"; focusable: true; onClicked: root.closeEventMenu() }
-          }
-          Flow {
-            width: parent.width
-            visible: eventMenu.editable && eventMenu.actionMode !== ""
-            spacing: Style.space(6)
-            Keys.onEscapePressed: eventMenu.showActions("")
-            Button {
-              id: editInstance
-              visible: eventMenu.instance && eventMenu.actionMode === "edit"
-              enabled: !root.writeBusy
-              text: "This occurrence"
-              focusable: true
-              bordered: true
-              onClicked: eventMenu.edit("this")
-            }
-            Button {
-              id: editSeries
-              visible: eventMenu.actionMode === "edit"
-              enabled: !root.writeBusy
-              text: "Entire series"
-              focusable: true
-              bordered: true
-              onClicked: eventMenu.edit("all")
-            }
-            Button {
-              visible: eventMenu.instance && eventMenu.actionMode === "more"
-              enabled: !root.writeBusy
-              text: eventMenu.series ? "Delete this occurrence" : "Delete event"
-              focusable: true
-              foreground: Commons.Color.urgent
-              onClicked: root.requestEventRemoval(eventMenu.entry, "this")
-            }
-            Button {
-              visible: eventMenu.series && eventMenu.actionMode === "more"
-              enabled: !root.writeBusy
-              text: "Delete series"
-              focusable: true
-              foreground: Commons.Color.urgent
-              onClicked: root.requestEventRemoval(eventMenu.entry, "all")
-            }
-            Button { id: backButton; text: "Back"; focusable: true; onClicked: eventMenu.showActions("") }
           }
         }
       }
@@ -2357,10 +2341,14 @@ Panel {
     font.bold: true
   }
 
-  component FormWarning: PopupLabel {
-    visible: text !== ""
-    color: Commons.Color.urgent
-    font.pixelSize: Style.font.bodySmall
+  // Keeps the width of its widest label, so a changing label never moves its neighbours.
+  component SteadyButton: Button {
+    id: steady
+    property var labels: []
+    FontMetrics { id: steadyMetrics; font.family: steady.fontFamily; font.pixelSize: steady.fontSize; font.bold: true }
+    width: Math.max(implicitWidth, Math.ceil(labels.reduce(function(widest, label) {
+      return Math.max(widest, steadyMetrics.advanceWidth(label))
+    }, 0)) + horizontalPadding * 2 + Style.space(4))
   }
 
   component FormButton: Button {
@@ -2382,34 +2370,116 @@ Panel {
     Keys.onEnterPressed: toggled()
   }
 
-  // Keep the footer in the natural Tab order. When the form exceeds the
-  // viewport, pin its controls just inside the visible bottom edge.
-  component ActionFooter: Item {
-    id: footer
-    default property alias controls: bar.data
-    property real controlHeight: Style.spacing.controlHeight
-    width: parent.width
-    height: bar.height
-    z: 2
-    Rectangle {
-      id: bar
-      width: parent.width
-      height: footer.controlHeight + Style.space(10)
-      y: Math.min(0, calendarScroll.contentY + calendarScroll.height - height - Style.space(10)
-        - footer.y - footer.parent.mapToItem(contentWrap, 0, 0).y)
-      color: Qt.tint(root.surface, Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent))
-      Rectangle {
-        visible: bar.y < 0
-        anchors.top: parent.bottom
-        width: parent.width
-        height: Style.space(10)
-        color: bar.color
+  // A form laid over the calendar. Its fields scroll between a fixed top edge
+  // and a footer with one reserved line for problems and hints.
+  component FormSheet: Rectangle {
+    id: sheet
+    default property alias fields: sheetBody.data
+    property alias actions: sheetActions.data
+    property real actionHeight: Style.spacing.controlHeight
+    property real maximumHeight: 0
+    property string status: ""
+    property bool problem: false
+    readonly property real inset: Style.space(10)
+    readonly property real naturalHeight: sheetBody.implicitHeight + sheetFooter.height + 3 * inset
+    readonly property real targetHeight: Math.min(naturalHeight, maximumHeight)
+    property bool settled: false
+
+    function toTop() {
+      sheetScroll.cancelFlick()
+      scrollMotion.stop()
+      sheetScroll.contentY = 0
+    }
+    function scrollTo(y) {
+      var view = targetHeight - sheetFooter.height - 2 * inset
+      scrollMotion.to = Math.max(0, Math.min(y, sheetBody.implicitHeight - view))
+      if (scrollMotion.to !== sheetScroll.contentY) scrollMotion.restart()
+    }
+    function showItem(item) { scrollTo(item.mapToItem(sheetBody, 0, 0).y) }
+    function reveal(item) {
+      var node = item
+      while (node && node !== sheetBody) node = node.parent
+      if (!node || !visible) return
+      var top = item.mapToItem(sheetBody, 0, 0).y - Style.space(20)
+      var bottom = top + item.height + Style.space(28)
+      var view = targetHeight - sheetFooter.height - 2 * inset
+      scrollTo(Math.min(top, Math.max(sheetScroll.contentY, bottom - view)))
+    }
+
+    height: targetHeight
+    // Grow with the form's own sections, but open at full size.
+    Behavior on height {
+      enabled: sheet.settled
+      NumberAnimation { duration: Style.duration(160); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+    }
+    onVisibleChanged: {
+      settled = false
+      if (visible) { appear.restart(); settle.restart() }
+    }
+    Timer { id: settle; interval: 60; onTriggered: sheet.settled = sheet.visible }
+    NumberAnimation { id: appear; target: sheet; property: "opacity"; from: 0; to: 1; duration: Style.duration(120); easing.type: Easing.OutCubic }
+
+    clip: true
+    radius: Style.cornerRadius
+    color: Qt.tint(root.surface, Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent))
+    border.color: Commons.Color.accent
+    border.width: 1
+
+    MouseArea {
+      anchors.fill: parent
+      acceptedButtons: Qt.AllButtons
+      hoverEnabled: true
+      onWheel: function(wheel) { wheel.accepted = true }
+    }
+
+    Flickable {
+      id: sheetScroll
+      anchors.fill: parent
+      anchors.margins: sheet.inset
+      anchors.bottomMargin: sheetFooter.height + sheet.inset
+      contentWidth: width
+      contentHeight: sheetBody.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      ScrollBar.vertical: ScrollBar {
+        parent: sheet
+        x: sheet.width - width - 1
+        y: sheetScroll.y
+        height: sheetScroll.height
+        // Always on while fields are out of view, but not during a brief resize.
+        policy: sheet.targetHeight < sheet.naturalHeight - 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
       }
-      MouseArea { anchors.fill: parent; anchors.bottomMargin: -Style.space(10) }
+      NumberAnimation { id: scrollMotion; target: sheetScroll; property: "contentY"; duration: Style.duration(140); easing.type: Easing.OutCubic }
+      Column {
+        id: sheetBody
+        width: sheetScroll.width
+        spacing: Style.space(8)
+      }
+    }
+
+    Column {
+      id: sheetFooter
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
+      anchors.margins: sheet.inset
+      spacing: Style.space(6)
       Rectangle {
         width: parent.width
         height: 1
         color: Util.alpha(Commons.Color.foreground, 0.16)
+      }
+      PopupLabel {
+        text: sheet.status || " "
+        color: sheet.problem ? Model.contrastingForeground(root.surface, Commons.Color.urgent, Commons.Color.foreground) : root.secondaryText
+        font.pixelSize: Style.font.bodySmall
+        maximumLineCount: 3
+        elide: Text.ElideRight
+      }
+      Item {
+        id: sheetActions
+        width: parent.width
+        height: sheet.actionHeight
       }
     }
   }
@@ -2628,7 +2698,7 @@ Panel {
     property bool allowMidnight: false
     signal changed(string value)
     spacing: Style.space(4)
-    width: Style.space(130)
+    width: Style.space(118)
     readonly property var parsed: Model.parseTimeText(value)
     readonly property string display: !allowMidnight && parsed?.hour === 24 ? value : Model.clockInput(value, root.timeFormat)
     readonly property bool editing: input.activeFocus
@@ -2751,268 +2821,247 @@ Panel {
     Keys.onDownPressed: step(-1)
   }
 
-  component SettingsPage: Rectangle {
+  component SettingsPage: FormSheet {
     id: settingsPage
     readonly property alias setupItem: setupForm
+    maximumHeight: height
+    problem: root.settingsError !== ""
+    status: root.settingsError || (root.settingsChanged ? "Unsaved changes" : "")
     Keys.onEscapePressed: root.showingSetup ? root.cancelSetup() : root.requestCancelSettings()
-    height: settingsColumn.implicitHeight + Style.space(20)
-    radius: Style.cornerRadius
-    color: Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
-    border.color: Commons.Color.accent
-    border.width: 1
-
-    Column {
-      id: settingsColumn
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.top: parent.top
-      anchors.margins: Style.space(10)
-      spacing: Style.space(10)
-
-      PopupLabel {
-        text: "Calendar settings"
-        font.pixelSize: Style.font.heading
-        font.bold: true
+    PopupLabel {
+      text: "Calendar settings"
+      font.pixelSize: Style.font.heading
+      font.bold: true
+    }
+    SettingsSection {
+      title: "Display"
+      SettingsChoiceRow {
+        label: "Time format"
+        hint: "How times are shown in events and the grid."
+        value: root.draftTimeFormat
+        options: [{ value: "12h", label: "AM/PM" }, { value: "24h", label: "24-hour" }]
+        onChanged: function(value) { root.draftTimeFormat = value }
       }
-
-      SettingsSection {
-        title: "Display"
-        SettingsChoiceRow {
-          label: "Time format"
-          hint: "How times are shown in events and the grid."
-          value: root.draftTimeFormat
-          options: [{ value: "12h", label: "AM/PM" }, { value: "24h", label: "24-hour" }]
-          onChanged: function(value) { root.draftTimeFormat = value }
-        }
-        SettingsChoiceRow {
-          label: "Default view"
-          hint: "Which calendar view opens first."
-          value: root.draftDefaultView
-          options: [{ value: "month", label: "Month" }, { value: "week", label: "Week" }, { value: "work-week", label: "Work week" }, { value: "day", label: "Day" }]
-          onChanged: function(value) { root.draftDefaultView = value }
-        }
-        SettingsChoiceRow {
-          label: "Week starts"
-          hint: "First day shown in week and month grids."
-          value: root.draftWeekStartDay
-          options: [{ value: "0", label: "Sunday" }, { value: "1", label: "Monday" }]
-          onChanged: function(value) { root.draftWeekStartDay = value }
-        }
-        Item {
-          width: parent.width
-          height: Style.spacing.controlHeight
-          SettingsHintLabel {
-            anchors.verticalCenter: parent.verticalCenter
-            text: "Week numbers"
-            hint: "ISO week numbers in month view."
-          }
-          FormSwitch {
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            accessibleName: "Week numbers"
-            checked: root.draftShowWeekNumbers
-            onToggled: root.draftShowWeekNumbers = !root.draftShowWeekNumbers
-          }
-        }
-        SettingsDropdownRow {
-          label: "Default calendar"
-          hint: "Automatic uses the first writable calendar."
-          value: root.draftDefaultCalendarId
-          options: root.writableCalendarChoices()
-          onChanged: function(value) { root.draftDefaultCalendarId = String(value || "") }
-        }
-        SettingsDropdownRow {
-          label: "Remind me"
-          hint: "Desktop notification before timed events. Click a meeting toast to join."
-          value: root.draftReminderMinutes
-          options: [
-            { value: "0", label: "Off" },
-            { value: "5", label: "5 minutes before" },
-            { value: "10", label: "10 minutes before" },
-            { value: "15", label: "15 minutes before" },
-            { value: "30", label: "30 minutes before" }
-          ]
-          onChanged: function(value) { root.draftReminderMinutes = String(value || "10") }
-        }
+      SettingsChoiceRow {
+        label: "Default view"
+        hint: "Which calendar view opens first."
+        value: root.draftDefaultView
+        options: [{ value: "month", label: "Month" }, { value: "week", label: "Week" }, { value: "work-week", label: "Work week" }, { value: "day", label: "Day" }]
+        onChanged: function(value) { root.draftDefaultView = value }
       }
-
-      Column {
+      SettingsChoiceRow {
+        label: "Week starts"
+        hint: "First day shown in week and month grids."
+        value: root.draftWeekStartDay
+        options: [{ value: "0", label: "Sunday" }, { value: "1", label: "Monday" }]
+        onChanged: function(value) { root.draftWeekStartDay = value }
+      }
+      Item {
         width: parent.width
-        spacing: Style.space(6)
-        FormWarning { text: root.settingsError }
-        Button {
-          text: root.hoursExpanded ? "▾  Visible hours" : "▸  Visible hours"
-          focusable: true
-          onClicked: root.hoursExpanded = !root.hoursExpanded
+        height: Style.spacing.controlHeight
+        SettingsHintLabel {
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Week numbers"
+          hint: "ISO week numbers in month view."
         }
-        SettingsRangeRow {
-          visible: root.hoursExpanded
-          label: "Week"
-          hint: "Hour range shown in week and work week views."
-          startValue: String(root.draftCustomWeekStartHour)
-          endValue: String(root.draftCustomWeekEndHour)
-          onStartChanged: function(value) { root.draftCustomWeekStartHour = parseInt(value, 10) }
-          onEndChanged: function(value) { root.draftCustomWeekEndHour = parseInt(value, 10) }
-        }
-        SettingsRangeRow {
-          visible: root.hoursExpanded
-          label: "Day"
-          hint: "Hour range shown in day view."
-          startValue: String(root.draftCustomDayStartHour)
-          endValue: String(root.draftCustomDayEndHour)
-          onStartChanged: function(value) { root.draftCustomDayStartHour = parseInt(value, 10) }
-          onEndChanged: function(value) { root.draftCustomDayEndHour = parseInt(value, 10) }
-        }
-      }
-
-      SettingsSection {
-        title: "Calendars"
-        statusText: calendarService && calendarService.pendingRemoveId ? "Removing…" : (calendarService && calendarService.removeError ? calendarService.removeError : (calendarService && calendarService.syncing ? "Syncing" : ""))
-        PopupLabel {
-          text: "Save to apply names and colors. Calendar actions take effect immediately."
-          font.pixelSize: Style.font.caption
-          color: root.secondaryText
-        }
-        Repeater {
-          model: calendarService ? calendarService.calendars : []
-          SettingsCalendarRow {
-            required property var modelData
-            required property int index
-            calendar: modelData
-            calendarIndex: index
-          }
-        }
-
-        Row {
-          visible: !root.showingSetup
-          spacing: Style.space(8)
-
-          Button {
-            focusable: true
-            text: "Add calendar"
-            bordered: true
-            onClicked: root.startSetup()
-          }
-
-          Button {
-            focusable: true
-            readonly property int hiddenCount: calendarService ? calendarService.hiddenCalendarCount : 0
-            visible: hiddenCount > 0
-            text: hiddenCount === 1 ? "Show 1 hidden calendar" : "Show " + hiddenCount + " hidden calendars"
-            bordered: true
-            onClicked: if (calendarService) calendarService.restoreHiddenCalendars()
-          }
-        }
-
-        Column {
-          id: setupForm
-          visible: root.showingSetup
-          width: parent.width
-          spacing: Style.space(8)
-
-          Text {
-            width: parent.width
-            text: "Add calendar"
-            color: Commons.Color.foreground
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.bodySmall
-            font.bold: true
-          }
-          Flow {
-            width: parent.width
-            spacing: Style.space(6)
-            Button { focusable: true; text: "CalDAV"; bordered: true; selected: root.setupKind === "caldav"; onClicked: root.setupKind = "caldav" }
-            Button { focusable: true; text: "iCalendar"; bordered: true; selected: root.setupKind === "webcal"; onClicked: root.setupKind = "webcal" }
-            Button { focusable: true; text: "On this computer"; bordered: true; selected: root.setupKind === "local"; onClicked: root.setupKind = "local" }
-          }
-          Text {
-            width: parent.width
-            text: root.setupKind === "local"
-              ? "Creates a calendar that stays on this computer."
-              : (root.setupKind === "webcal"
-                ? "Subscribes to a read-only iCalendar feed."
-                : "iCloud, Nextcloud, Fastmail, and other CalDAV servers.")
-            color: Commons.Color.foreground
-            wrapMode: Text.WordWrap
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.caption
-          }
-          TextField {
-            width: parent.width
-            text: root.setupName
-            placeholderText: "Display name"
-            onTextChanged: root.setupName = text
-            onAccepted: root.commitSetup()
-          }
-          TextField {
-            visible: root.setupKind === "caldav" || root.setupKind === "webcal"
-            width: parent.width
-            text: root.setupUrl
-            placeholderText: root.setupKind === "webcal" ? "iCalendar URL" : "CalDAV URL"
-            onTextChanged: root.setupUrl = text
-            onAccepted: root.commitSetup()
-          }
-          TextField {
-            visible: root.setupKind === "caldav"
-            width: parent.width
-            text: root.setupUser
-            placeholderText: "Username / email"
-            onTextChanged: root.setupUser = text
-            onAccepted: root.commitSetup()
-          }
-          TextField {
-            visible: root.setupKind === "caldav"
-            width: parent.width
-            text: root.setupPassword
-            placeholderText: "Password or app-specific password"
-            password: true
-            onTextChanged: root.setupPassword = text
-            onAccepted: root.commitSetup()
-          }
-          Text {
-            visible: root.setupError !== "" || (calendarService && calendarService.setupStatus !== "")
-            width: parent.width
-            text: root.setupError || (calendarService ? calendarService.setupStatus : "")
-            textFormat: Text.PlainText
-            color: root.setupError !== "" ? Commons.Color.urgent : Commons.Color.accent
-            wrapMode: Text.WordWrap
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.bodySmall
-          }
-          Row {
-            spacing: Style.space(8)
-            Button {
-              focusable: true
-              text: root.setupKind === "local" ? "Create calendar" : (root.setupKind === "webcal" ? "Add subscription" : "Add CalDAV source")
-              onClicked: root.commitSetup()
-            }
-            Button { focusable: true; text: "Cancel"; bordered: true; onClicked: root.cancelSetup() }
-          }
-        }
-      }
-
-      ActionFooter {
-        Button {
-          anchors.bottom: parent.bottom
-          text: "Restore defaults"
-          focusable: true
-          onClicked: root.restoreSettingsDefaults()
-        }
-        Row {
+        FormSwitch {
           anchors.right: parent.right
-          anchors.bottom: parent.bottom
+          anchors.verticalCenter: parent.verticalCenter
+          accessibleName: "Week numbers"
+          checked: root.draftShowWeekNumbers
+          onToggled: root.draftShowWeekNumbers = !root.draftShowWeekNumbers
+        }
+      }
+      SettingsDropdownRow {
+        label: "Default calendar"
+        hint: "Automatic uses the first writable calendar."
+        value: root.draftDefaultCalendarId
+        options: root.writableCalendarChoices()
+        onChanged: function(value) { root.draftDefaultCalendarId = String(value || "") }
+      }
+      SettingsDropdownRow {
+        label: "Remind me"
+        hint: "Desktop notification before timed events. Click a meeting toast to join."
+        value: root.draftReminderMinutes
+        options: [
+          { value: "0", label: "Off" },
+          { value: "5", label: "5 minutes before" },
+          { value: "10", label: "10 minutes before" },
+          { value: "15", label: "15 minutes before" },
+          { value: "30", label: "30 minutes before" }
+        ]
+        onChanged: function(value) { root.draftReminderMinutes = String(value || "10") }
+      }
+    }
+    Column {
+      width: parent.width
+      spacing: Style.space(6)
+      Button {
+        text: root.hoursExpanded ? "▾  Visible hours" : "▸  Visible hours"
+        focusable: true
+        onClicked: root.hoursExpanded = !root.hoursExpanded
+      }
+      SettingsRangeRow {
+        visible: root.hoursExpanded
+        label: "Week"
+        hint: "Hour range shown in week and work week views."
+        startValue: String(root.draftCustomWeekStartHour)
+        endValue: String(root.draftCustomWeekEndHour)
+        onStartChanged: function(value) { root.draftCustomWeekStartHour = parseInt(value, 10) }
+        onEndChanged: function(value) { root.draftCustomWeekEndHour = parseInt(value, 10) }
+      }
+      SettingsRangeRow {
+        visible: root.hoursExpanded
+        label: "Day"
+        hint: "Hour range shown in day view."
+        startValue: String(root.draftCustomDayStartHour)
+        endValue: String(root.draftCustomDayEndHour)
+        onStartChanged: function(value) { root.draftCustomDayStartHour = parseInt(value, 10) }
+        onEndChanged: function(value) { root.draftCustomDayEndHour = parseInt(value, 10) }
+      }
+    }
+    SettingsSection {
+      title: "Calendars"
+      statusText: calendarService && calendarService.pendingRemoveId ? "Removing…" : (calendarService && calendarService.removeError ? calendarService.removeError : (calendarService && calendarService.syncing ? "Syncing" : ""))
+      PopupLabel {
+        text: "Save to apply names and colors. Calendar actions take effect immediately."
+        font.pixelSize: Style.font.caption
+        color: root.secondaryText
+      }
+      Repeater {
+        model: calendarService ? calendarService.calendars : []
+        SettingsCalendarRow {
+          required property var modelData
+          required property int index
+          calendar: modelData
+          calendarIndex: index
+        }
+      }
+      Row {
+        visible: !root.showingSetup
+        spacing: Style.space(8)
+        Button {
+          focusable: true
+          text: "Add calendar"
+          bordered: true
+          onClicked: root.startSetup()
+        }
+        Button {
+          focusable: true
+          readonly property int hiddenCount: calendarService ? calendarService.hiddenCalendarCount : 0
+          visible: hiddenCount > 0
+          text: hiddenCount === 1 ? "Show 1 hidden calendar" : "Show " + hiddenCount + " hidden calendars"
+          bordered: true
+          onClicked: if (calendarService) calendarService.restoreHiddenCalendars()
+        }
+      }
+      Column {
+        id: setupForm
+        visible: root.showingSetup
+        width: parent.width
+        spacing: Style.space(8)
+        Text {
+          width: parent.width
+          text: "Add calendar"
+          color: Commons.Color.foreground
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          font.bold: true
+        }
+        Flow {
+          width: parent.width
+          spacing: Style.space(6)
+          Button { focusable: true; text: "CalDAV"; bordered: true; selected: root.setupKind === "caldav"; onClicked: root.setupKind = "caldav" }
+          Button { focusable: true; text: "iCalendar"; bordered: true; selected: root.setupKind === "webcal"; onClicked: root.setupKind = "webcal" }
+          Button { focusable: true; text: "On this computer"; bordered: true; selected: root.setupKind === "local"; onClicked: root.setupKind = "local" }
+        }
+        Text {
+          width: parent.width
+          text: root.setupKind === "local"
+            ? "Creates a calendar that stays on this computer."
+            : (root.setupKind === "webcal"
+              ? "Subscribes to a read-only iCalendar feed."
+              : "iCloud, Nextcloud, Fastmail, and other CalDAV servers.")
+          color: Commons.Color.foreground
+          wrapMode: Text.WordWrap
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+        TextField {
+          width: parent.width
+          text: root.setupName
+          placeholderText: "Display name"
+          onTextChanged: root.setupName = text
+          onAccepted: root.commitSetup()
+        }
+        TextField {
+          visible: root.setupKind === "caldav" || root.setupKind === "webcal"
+          width: parent.width
+          text: root.setupUrl
+          placeholderText: root.setupKind === "webcal" ? "iCalendar URL" : "CalDAV URL"
+          onTextChanged: root.setupUrl = text
+          onAccepted: root.commitSetup()
+        }
+        TextField {
+          visible: root.setupKind === "caldav"
+          width: parent.width
+          text: root.setupUser
+          placeholderText: "Username / email"
+          onTextChanged: root.setupUser = text
+          onAccepted: root.commitSetup()
+        }
+        TextField {
+          visible: root.setupKind === "caldav"
+          width: parent.width
+          text: root.setupPassword
+          placeholderText: "Password or app-specific password"
+          password: true
+          onTextChanged: root.setupPassword = text
+          onAccepted: root.commitSetup()
+        }
+        Text {
+          visible: root.setupError !== "" || (calendarService && calendarService.setupStatus !== "")
+          width: parent.width
+          text: root.setupError || (calendarService ? calendarService.setupStatus : "")
+          textFormat: Text.PlainText
+          color: root.setupError !== "" ? Commons.Color.urgent : Commons.Color.accent
+          wrapMode: Text.WordWrap
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.bodySmall
+        }
+        Row {
           spacing: Style.space(8)
-          Button { text: "Cancel"; focusable: true; onClicked: root.requestCancelSettings() }
           Button {
-            id: saveSettingsButton
-            text: "Save changes"
-            selected: enabled
-            opacity: enabled ? 1 : 0.5
-            enabled: root.settingsChanged && !root.settingsError
             focusable: true
-            bordered: true
-            onClicked: root.saveSettings()
+            text: root.setupKind === "local" ? "Create calendar" : (root.setupKind === "webcal" ? "Add subscription" : "Add CalDAV source")
+            onClicked: root.commitSetup()
           }
+          Button { focusable: true; text: "Cancel"; bordered: true; onClicked: root.cancelSetup() }
+        }
+      }
+    }
+    actions: Item {
+      anchors.fill: parent
+      Button {
+        anchors.bottom: parent.bottom
+        text: "Restore defaults"
+        focusable: true
+        onClicked: root.restoreSettingsDefaults()
+      }
+      Row {
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        spacing: Style.space(8)
+        Button { text: "Cancel"; focusable: true; onClicked: root.requestCancelSettings() }
+        Button {
+          id: saveSettingsButton
+          text: "Save changes"
+          selected: enabled
+          opacity: enabled ? 1 : 0.5
+          enabled: root.settingsChanged && !root.settingsError
+          focusable: true
+          bordered: true
+          onClicked: root.saveSettings()
         }
       }
     }
@@ -3350,7 +3399,7 @@ Panel {
     signal clicked()
     signal doubleClicked()
 
-    implicitWidth: label.implicitWidth + Style.spacing.controlPaddingX * 2 + Style.space(2)
+    implicitWidth: Math.ceil(boldMetrics.advanceWidth) + Style.spacing.controlPaddingX * 2 + Style.space(2)
     implicitHeight: label.implicitHeight + Style.spacing.controlPaddingY * 2 + Style.space(2)
     radius: Style.cornerRadius
     color: mouse.pressed ? Style.pressedFillFor(Commons.Color.foreground, Commons.Color.accent)
@@ -3358,6 +3407,7 @@ Panel {
       : selected ? Style.selectedFillFor(Commons.Color.foreground, Commons.Color.accent)
       : "transparent"
 
+    TextMetrics { id: boldMetrics; text: viewButton.text; font.family: label.font.family; font.pixelSize: Style.font.body; font.bold: true }
     Text {
       id: label
       anchors.centerIn: parent
@@ -3610,79 +3660,66 @@ Panel {
     }
   }
 
-  component OutsideHours: Column {
+  // Counts for events before or after the visible hours. Each opens the day's
+  // agenda, so the hours below stay where they are.
+  component OutsideHours: Item {
     id: outside
     required property var grid
     required property string period
-    property string expandedKey: ""
-    readonly property int expandedIndex: root.viewDays.findIndex(function(day) {
-      return Model.keyForDate(day) === outside.expandedKey
-    })
-    visible: grid.layouts.some(function(day) { return day[outside.period].length > 0 })
-    spacing: Style.space(4)
-    width: grid.width
-
-    function revealLaterEvents() {
-      if (!visible || !expandedKey || root.creatingEvent) return
-      var top = outside.mapToItem(contentWrap, 0, 0).y
-      calendarScroll.contentY = Math.max(0, Math.min(top, calendarScroll.contentHeight - calendarScroll.height))
-    }
-
-    Connections {
-      target: root
-      function onSelectedKeyChanged() { outside.expandedKey = "" }
-      function onViewModeChanged() { outside.expandedKey = "" }
-    }
-
-    Item {
-      width: parent.width
-      height: Style.space(22)
-      Repeater {
-        model: outside.grid.layouts
-        Button {
-          required property var modelData
-          required property int index
-          readonly property int count: modelData[outside.period].length
-          visible: count > 0
-          x: outside.grid.gridLeft + index * (width + outside.grid.columnGap)
-          width: outside.grid.columnWidth()
-          height: parent.height
-          horizontalPadding: Style.space(2)
-          verticalPadding: 0
-          fontSize: Style.font.caption
-          selected: outside.expandedIndex === index
-          text: count + (outside.period === "earlier" ? " earlier" : " later")
-          onClicked: {
-            var key = Model.keyForDate(root.viewDays[index])
-            root.selectedKey = key
-            outside.expandedKey = outside.expandedKey === key ? "" : key
-            if (outside.expandedKey && outside.period === "later")
-              Qt.callLater(outside.revealLaterEvents)
-          }
-        }
+    height: Style.space(18)
+    Repeater {
+      model: outside.grid.outside
+      Button {
+        required property var modelData
+        required property int index
+        readonly property int count: modelData[outside.period].length
+        visible: count > 0
+        x: outside.grid.gridLeft + index * (width + outside.grid.columnGap)
+        y: outside.period === "earlier" ? (outside.grid.allDayCounts[index] || 0) * Style.space(18) : 0
+        width: outside.grid.columnWidth()
+        height: parent.height
+        horizontalPadding: Style.space(2)
+        verticalPadding: 0
+        fontSize: Style.font.caption
+        text: count + (outside.period === "earlier" ? " earlier" : " later")
+        onClicked: root.showAgenda(Model.keyForDate(root.viewDays[index]), this, modelData[outside.period], 0)
       }
-    }
-
-    EventList {
-      width: parent.width
-      visible: events.length > 0
-      events: outside.grid.layouts[outside.expandedIndex]?.[outside.period] || []
     }
   }
 
-  component TimeGridView: Column {
+  component TimeGridView: Item {
     id: timeGridView
-    spacing: Style.space(6)
+    readonly property alias scroller: hours
     readonly property int hourStart: root.viewMode === "day" ? root.dayStartHour : (root.viewMode === "work-week" ? root.workWeekStartHour : root.weekStartHour)
     readonly property int hourEnd: root.viewMode === "day" ? root.dayEndHour : (root.viewMode === "work-week" ? root.workWeekEndHour : root.weekEndHour)
     readonly property int hourCount: hourEnd - hourStart
-    readonly property int hourHeight: root.viewMode === "day" ? Style.space(50) : Style.space(42)
+    // Fill the frame; scroll only when the range is too long to stay readable.
+    readonly property int hourHeight: Math.max(root.viewMode === "day" ? Style.space(50) : Style.space(36),
+      Math.floor((hours.height - hoursInset) / hourCount))
+    readonly property int hoursInset: Style.space(6)
     readonly property int gridLeft: Style.space(48)
     readonly property int gridRight: Style.space(8)
     readonly property int columnGap: Style.space(4)
     readonly property var layouts: root.viewDays.map(function(day) {
       return Model.timeGridDay(root.eventGroups, Model.keyForDate(day), timeGridView.hourStart, timeGridView.hourEnd, Style.space(22) / timeGridView.hourHeight)
     })
+
+    // Separate from the layouts, which depend on the row height these help decide.
+    readonly property var outside: root.viewDays.map(function(day) {
+      return Model.timeGridDay(root.eventGroups, Model.keyForDate(day), timeGridView.hourStart, timeGridView.hourEnd, 0)
+    })
+
+    // Start near now, or near the first event on other dates.
+    function showRelevantHours() {
+      Qt.callLater(function() {
+        if (root.viewMode === "month") return
+        var first = nowInView ? nowHour - 1 : layouts.reduce(function(hour, day) {
+          return day.segments.reduce(function(h, segment) { return Math.min(h, segment.startHour) }, hour)
+        }, 9) - 0.5
+        hours.cancelFlick()
+        hours.contentY = Math.max(0, Math.min(yForHour(first), hours.contentHeight - hours.height))
+      })
+    }
 
     function columnWidth() {
       return Math.max(1, (timeGridView.width - timeGridView.gridLeft - timeGridView.gridRight - Math.max(0, root.viewDays.length - 1) * timeGridView.columnGap) / Math.max(1, root.viewDays.length))
@@ -3708,16 +3745,16 @@ Panel {
       return -1
     }
     readonly property bool nowInView: nowDayIndex >= 0 && nowHour >= hourStart && nowHour <= hourEnd
-    readonly property int allDayCount: {
-      var count = 0
-      for (var i = 0; i < root.viewDays.length; i++) {
-        count = Math.max(count, Model.allDayEventsForDay(root.eventGroups, Model.keyForDate(root.viewDays[i])).length)
-      }
-      return count
-    }
-    readonly property int allDayRowHeight: allDayCount > 0 ? allDayCount * Style.space(18) + Style.space(8) : 0
+    readonly property var allDayCounts: root.viewDays.map(function(day) {
+      return Model.allDayEventsForDay(root.eventGroups, Model.keyForDate(day)).length
+    })
+    // One row is always kept, so a first all-day or early event moves nothing.
+    readonly property int bandRows: allDayCounts.reduce(function(rows, count, day) {
+      return Math.max(rows, count + (outside[day]?.earlier.length ? 1 : 0))
+    }, 1)
 
     Item {
+      id: dayHeaders
       width: parent.width
       height: Style.space(42)
       Repeater {
@@ -3783,15 +3820,22 @@ Panel {
       }
     }
 
-    Item {
-      visible: timeGridView.allDayCount > 0
+    Flickable {
+      id: band
+      anchors.top: dayHeaders.bottom
+      anchors.topMargin: Style.space(4)
       width: parent.width
-      height: timeGridView.allDayRowHeight
+      height: Math.min(timeGridView.bandRows, 5.5) * Style.space(18) + Style.space(2)
+      contentWidth: width
+      contentHeight: timeGridView.bandRows * Style.space(18) + Style.space(2)
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      ScrollBar.vertical: ScrollBar {}
 
       Text {
-        x: 0
+        visible: timeGridView.allDayCounts.some(function(count) { return count > 0 })
         width: timeGridView.gridLeft - timeGridView.columnGap
-        height: parent.height
+        height: Style.space(20)
         text: "All day"
         color: Commons.Color.foreground
         horizontalAlignment: Text.AlignRight
@@ -3808,7 +3852,7 @@ Panel {
           required property int index
           x: timeGridView.gridLeft + index * (timeGridView.columnWidth() + timeGridView.columnGap)
           width: timeGridView.columnWidth()
-          height: parent.height
+          height: band.contentHeight
           Column {
             anchors.fill: parent
             anchors.margins: Style.space(2)
@@ -3827,139 +3871,159 @@ Panel {
           }
         }
       }
+      OutsideHours {
+        grid: timeGridView
+        period: "earlier"
+        width: parent.width
+        y: Style.space(1)
+      }
     }
 
-    OutsideHours { grid: timeGridView; period: "earlier" }
-
-    Item {
+    Flickable {
+      id: hours
+      anchors.top: band.bottom
+      anchors.bottom: parent.bottom
+      // Kept whenever later events are possible, so the hours never resize for one.
+      anchors.bottomMargin: timeGridView.hourEnd < 24 ? Style.space(22) : 0
       width: parent.width
-      height: timeGridView.hourCount * timeGridView.hourHeight
+      contentWidth: width
+      contentHeight: hourGrid.y + hourGrid.height
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      ScrollBar.vertical: ScrollBar {}
 
-      Repeater {
-        model: timeGridView.hourCount + 1
-        Text {
-          required property int index
-          x: 0
-          y: index * timeGridView.hourHeight - (index === timeGridView.hourCount ? implicitHeight - Style.space(2) : Style.space(6))
-          width: timeGridView.gridLeft - timeGridView.columnGap
-          text: Model.formatHourLabel(index + timeGridView.hourStart, root.timeFormat)
-          color: root.secondaryText
-          horizontalAlignment: Text.AlignRight
-          font.family: root.bar ? root.bar.fontFamily : Style.font.family
-          font.pixelSize: Style.font.caption
-          opacity: timeGridView.nowInView && Math.abs(index * timeGridView.hourHeight - timeGridView.yForHour(timeGridView.nowHour)) < Style.space(14) ? 0 : 1
-        }
-      }
+      Item {
+        id: hourGrid
+        y: timeGridView.hoursInset
+        width: parent.width
+        height: timeGridView.hourCount * timeGridView.hourHeight
 
-      Rectangle {
-        z: 5
-        visible: timeGridView.nowInView
-        x: timeGridView.gridLeft
-        y: timeGridView.yForHour(timeGridView.nowHour) - 1
-        width: parent.width - timeGridView.gridLeft - timeGridView.gridRight
-        height: 2
-        color: Commons.Color.urgent
-      }
-
-      Rectangle {
-        z: 6
-        visible: timeGridView.nowInView
-        width: Style.space(8)
-        height: Style.space(8)
-        radius: width / 2
-        color: Commons.Color.urgent
-        x: timeGridView.gridLeft + timeGridView.nowDayIndex * (timeGridView.columnWidth() + timeGridView.columnGap) - width / 2
-        y: timeGridView.yForHour(timeGridView.nowHour) - height / 2
-      }
-
-      Text {
-        z: 7
-        visible: timeGridView.nowInView
-        x: Math.max(0, timeGridView.gridLeft - timeGridView.columnGap - implicitWidth)
-        y: timeGridView.yForHour(timeGridView.nowHour) - implicitHeight / 2
-        text: Model.formatClockTime(root.now.getHours(), root.now.getMinutes(), root.timeFormat)
-        color: Model.contrastingForeground(root.surface, Commons.Color.urgent, Commons.Color.foreground)
-        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-        font.pixelSize: Math.max(9, Style.font.caption - 1)
-        wrapMode: Text.NoWrap
-      }
-
-      Repeater {
-        model: root.viewDays
-        Item {
-          id: dayColumn
-          required property date modelData
-          required property int index
-          property string key: Model.keyForDate(modelData)
-          x: timeGridView.gridLeft + index * (timeGridView.columnWidth() + timeGridView.columnGap)
-          y: 0
-          width: timeGridView.columnWidth()
-          height: parent.height
-
-          Rectangle {
-            z: 0
-            anchors.fill: parent
-            visible: dayColumn.key === root.selectedKey
-            color: Util.alpha(Commons.Color.accent, 0.08)
+        Repeater {
+          model: timeGridView.hourCount + 1
+          Text {
+            required property int index
+            x: 0
+            y: index * timeGridView.hourHeight - (index === timeGridView.hourCount ? implicitHeight - Style.space(2) : Style.space(6))
+            width: timeGridView.gridLeft - timeGridView.columnGap
+            text: Model.formatHourLabel(index + timeGridView.hourStart, root.timeFormat)
+            color: root.secondaryText
+            horizontalAlignment: Text.AlignRight
+            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.pixelSize: Style.font.caption
+            opacity: timeGridView.nowInView && Math.abs(index * timeGridView.hourHeight - timeGridView.yForHour(timeGridView.nowHour)) < Style.space(14) ? 0 : 1
           }
+        }
 
-          Repeater {
-            model: timeGridView.hourCount
+        Rectangle {
+          z: 5
+          visible: timeGridView.nowInView
+          x: timeGridView.gridLeft
+          y: timeGridView.yForHour(timeGridView.nowHour) - 1
+          width: parent.width - timeGridView.gridLeft - timeGridView.gridRight
+          height: 2
+          color: Commons.Color.urgent
+        }
+
+        Rectangle {
+          z: 6
+          visible: timeGridView.nowInView
+          width: Style.space(8)
+          height: Style.space(8)
+          radius: width / 2
+          color: Commons.Color.urgent
+          x: timeGridView.gridLeft + timeGridView.nowDayIndex * (timeGridView.columnWidth() + timeGridView.columnGap) - width / 2
+          y: timeGridView.yForHour(timeGridView.nowHour) - height / 2
+        }
+
+        Text {
+          z: 7
+          visible: timeGridView.nowInView
+          x: Math.max(0, timeGridView.gridLeft - timeGridView.columnGap - implicitWidth)
+          y: timeGridView.yForHour(timeGridView.nowHour) - implicitHeight / 2
+          text: Model.formatClockTime(root.now.getHours(), root.now.getMinutes(), root.timeFormat)
+          color: Model.contrastingForeground(root.surface, Commons.Color.urgent, Commons.Color.foreground)
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Math.max(9, Style.font.caption - 1)
+          wrapMode: Text.NoWrap
+        }
+
+        Repeater {
+          model: root.viewDays
+          Item {
+            id: dayColumn
+            required property date modelData
+            required property int index
+            property string key: Model.keyForDate(modelData)
+            x: timeGridView.gridLeft + index * (timeGridView.columnWidth() + timeGridView.columnGap)
+            y: 0
+            width: timeGridView.columnWidth()
+            height: parent.height
+
             Rectangle {
-              required property int index
-              y: index * timeGridView.hourHeight
-              width: parent.width
-              height: timeGridView.hourHeight
-              color: index % 2 === 0 ? Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent, Commons.Color.urgent) : Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
-              border.color: Util.alpha(Commons.Color.muted, 0.35)
+              z: 0
+              anchors.fill: parent
+              visible: dayColumn.key === root.selectedKey
+              color: Util.alpha(Commons.Color.accent, 0.08)
+            }
+
+            Repeater {
+              model: timeGridView.hourCount
+              Rectangle {
+                required property int index
+                y: index * timeGridView.hourHeight
+                width: parent.width
+                height: timeGridView.hourHeight
+                color: index % 2 === 0 ? Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent, Commons.Color.urgent) : Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
+                border.color: Util.alpha(Commons.Color.muted, 0.35)
+                border.width: 1
+              }
+            }
+
+            Rectangle {
+              z: 1
+              visible: root.draggingTimeSelection && root.dragDayKey === dayColumn.key
+              x: Style.space(3)
+              y: timeGridView.yForHour(Math.min(root.dragStartHour, root.dragEndHour))
+              width: parent.width - Style.space(6)
+              height: Math.max(Style.space(12), Math.abs(root.dragEndHour - root.dragStartHour) * timeGridView.hourHeight)
+              radius: Style.cornerRadius
+              color: Util.alpha(Commons.Color.accent, 0.45)
+              border.color: Commons.Color.accent
               border.width: 1
             }
-          }
 
-          Rectangle {
-            z: 1
-            visible: root.draggingTimeSelection && root.dragDayKey === dayColumn.key
-            x: Style.space(3)
-            y: timeGridView.yForHour(Math.min(root.dragStartHour, root.dragEndHour))
-            width: parent.width - Style.space(6)
-            height: Math.max(Style.space(12), Math.abs(root.dragEndHour - root.dragStartHour) * timeGridView.hourHeight)
-            radius: Style.cornerRadius
-            color: Util.alpha(Commons.Color.accent, 0.45)
-            border.color: Commons.Color.accent
-            border.width: 1
-          }
-
-          MouseArea {
-            z: 2
-            anchors.fill: parent
-            cursorShape: Qt.CrossCursor
-            preventStealing: true
-            onPressed: function(mouse) { root.beginTimeSelection(dayColumn.key, timeGridView.hourForY(mouse.y)) }
-            onPositionChanged: function(mouse) { root.updateTimeSelection(timeGridView.hourForY(mouse.y)) }
-            onReleased: root.finishTimeSelection()
-            onCanceled: {
-              root.draggingTimeSelection = false
-              root.dragDayKey = ""
+            MouseArea {
+              z: 2
+              anchors.fill: parent
+              cursorShape: Qt.CrossCursor
+              preventStealing: true
+              onPressed: function(mouse) { root.beginTimeSelection(dayColumn.key, timeGridView.hourForY(mouse.y)) }
+              onPositionChanged: function(mouse) { root.updateTimeSelection(timeGridView.hourForY(mouse.y)) }
+              onReleased: root.finishTimeSelection()
+              onCanceled: {
+                root.draggingTimeSelection = false
+                root.dragDayKey = ""
+              }
             }
-          }
 
-          Repeater {
-            model: timeGridView.layouts[dayColumn.index]?.segments || []
-            EventCard {
-              z: 4
-              required property var modelData
-              readonly property real laneGap: Style.space(3)
-              readonly property real laneWidth: (parent.width - Style.space(6) - (modelData.lanes - 1) * laneGap) / modelData.lanes
-              x: Style.space(3) + modelData.lane * (laneWidth + laneGap)
-              y: timeGridView.yForHour(modelData.startHour)
-              width: laneWidth
-              height: Math.max(1, (modelData.displayEnd - modelData.startHour) * timeGridView.hourHeight)
-              mode: "block"
-              event: modelData.event
-              group: modelData.group || null
-              onClicked: function(mouse) {
-                if (group) root.showAgenda(dayColumn.key, this, group, 0)
-                else root.handleEventClick(event, mouse, this)
+            Repeater {
+              model: timeGridView.layouts[dayColumn.index]?.segments || []
+              EventCard {
+                z: 4
+                required property var modelData
+                readonly property real laneGap: Style.space(3)
+                readonly property real laneWidth: (parent.width - Style.space(6) - (modelData.lanes - 1) * laneGap) / modelData.lanes
+                x: Style.space(3) + modelData.lane * (laneWidth + laneGap)
+                y: timeGridView.yForHour(modelData.startHour)
+                width: laneWidth
+                height: Math.max(1, (modelData.displayEnd - modelData.startHour) * timeGridView.hourHeight)
+                mode: "block"
+                event: modelData.event
+                group: modelData.group || null
+                onClicked: function(mouse) {
+                  if (group) root.showAgenda(dayColumn.key, this, group, 0)
+                  else root.handleEventClick(event, mouse, this)
+                }
               }
             }
           }
@@ -3967,7 +4031,12 @@ Panel {
       }
     }
 
-    OutsideHours { grid: timeGridView; period: "later" }
+    OutsideHours {
+      anchors.bottom: parent.bottom
+      grid: timeGridView
+      period: "later"
+      width: parent.width
+    }
   }
 
   component EventCard: Rectangle {

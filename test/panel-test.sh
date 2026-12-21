@@ -14,7 +14,9 @@ cp "$root"/{Bridge.js,CalendarModel.js,Service.qml} "$dir/"
 cp "$root/test/panel-test.qml" "$dir/shell.qml"
 # Substitute only the Wayland window and expose controls to the offscreen test.
 sed -e '/^  KeyboardPanel {/,/^    contentHeight: panel.fittedContentHeight/c\
-  property alias scroller: calendarScroll\
+  property alias scroller: timeGridRoot.scroller\
+  property alias month: monthViewRoot\
+  property alias editor: editorSheet\
   property alias title: titleField\
   property alias location: locationField\
   property alias actions: createActions\
@@ -73,7 +75,7 @@ esac
 HELPER
 chmod +x "$dir/helper/omarchy-calendar-helper"
 if ! QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME= QT_STYLE_OVERRIDE= \
-  timeout 20 quickshell -p "$dir" --no-color > "$dir/log" 2>&1 ||
+  timeout 30 quickshell -p "$dir" --no-color > "$dir/log" 2>&1 ||
   ! grep -q 'panel workflows passed' "$dir/log" || grep -Eq 'WARN scene|ERROR' "$dir/log"; then
   cat "$dir/log"
   exit 1
@@ -88,4 +90,4 @@ grep -q -- '--calendar-id omarchy-calendar-local-1$' "$dir/helper/remove-calenda
 grep -q -- '--from 2026-12-16 --to 2026-12-19 --location Studio --description  --meeting-url  --meeting-kind none --all-day$' "$dir/helper/ranges"
 grep -q -- '--from 2026-12-18 --to 2026-12-21 .*--rrule FREQ=WEEKLY;BYDAY=FR;COUNT=120 .*--all-day$' "$dir/helper/ranges"
 [[ $(wc -l < "$dir/helper/ranges") == 2 ]]
-echo "ok - panel navigation, drafts, schedule and recurrence, event actions, agenda, settings and confirmed removals"
+echo "ok - panel navigation, drafts, schedule and recurrence, event actions, agenda, settings, confirmed removals and a stable layout"
