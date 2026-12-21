@@ -9,13 +9,15 @@ if [[ ${OMARCHY_CALENDAR_WRITE_TEST:-} != "1" ]]; then
   exit 0
 fi
 
-created=$("$ROOT/helper/omarchy-calendar-helper" create-event \
-  --provider evolution-data-server \
-  --calendar-id system-calendar \
-  --title "Omarchy Calendar Temporary Test" \
-  --from 2026-08-20T18:00:00Z \
-  --to 2026-08-20T18:15:00Z \
+create=("$ROOT/helper/omarchy-calendar-helper" create-event
+  --provider evolution-data-server
+  --calendar-id system-calendar
+  --request-id "$(python3 -c 'from uuid import uuid4; print(uuid4())')"
+  --title "Omarchy Calendar Temporary Test"
+  --from 2026-08-20T18:00:00Z
+  --to 2026-08-20T18:15:00Z
   --description "Temporary event created and deleted by omarchy-calendar write test")
+created=$("${create[@]}")
 uid=$(jq -r '.uid' <<<"$created")
 
 cleanup() {
@@ -26,6 +28,11 @@ cleanup() {
 trap cleanup EXIT
 
 jq -e '.ok == true and .calendar.id == "system-calendar" and (.uid | length) > 0' <<<"$created" >/dev/null
+
+# Simulate a lost success reply. A retry must find the first write.
+"${create[@]}" --retry-calendar-id system-calendar |
+  jq -e --arg uid "$uid" '.ok == true and .uid == $uid' >/dev/null
+echo "ok - retry resolves the original EDS event"
 
 "$ROOT/helper/omarchy-calendar-helper" snapshot --provider evolution-data-server --from 2026-08-20T00:00:00Z --to 2026-08-21T00:00:00Z |
   jq -e --arg uid "$uid" '.events[] | select(.uid == $uid and .title == "Omarchy Calendar Temporary Test")' >/dev/null

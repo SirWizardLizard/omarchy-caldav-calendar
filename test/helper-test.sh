@@ -467,6 +467,8 @@ class Stamp:
   def set_month(self, value): pass
   def set_day(self, value): pass
 class Existing:
+  rule = ""
+  def as_ical_string(self): return "BEGIN:VEVENT\n" + self.rule + "\nEND:VEVENT"
   def __init__(self): self.recurrence_id = None
   def get_dtstart(self): return Value()
   def get_dtend(self): return Value()
@@ -481,7 +483,9 @@ class Client:
   def is_readonly(self): return False
   def get_object_sync(self, uid, rid, cancel): self.get_rids.append(rid); return True, Existing()
   def modify_object_sync(self, existing, scope, flags, cancel): self.mods.append(scope); return True
+  def remove_object_sync(self, uid, rid, scope, flags, cancel): self.mods.append((uid, rid, scope)); return True
 class Source:
+  def get_uid(self): return "cal"
   def get_display_name(self): return "Calendar"
 class Component:
   @staticmethod
@@ -530,6 +534,31 @@ mod.component_event = lambda component, calendar, loaded, client: {"id": "cal:ui
 merged = []
 mod.merge_cache_event = lambda event, series=False: merged.append((dict(event), series))
 start = datetime(2026, 8, 1, 10, tzinfo=UTC); end = start + timedelta(hours=1)
+def reject_occurrence(action):
+  try:
+    action()
+  except ValueError as error:
+    assert "occurrence" in str(error), str(error)
+  else:
+    raise AssertionError("Missing occurrence ID accepted")
+reject_occurrence(lambda: mod.eds_delete_event("cal", "uid", "", "this"))
+reject_occurrence(lambda: mod.eds_update_event("cal", "uid", "", "One", start, end, False, "", "", "this", "other"))
+assert not clients
+for Existing.rule in ("RRULE:FREQ=DAILY", "RDATE;VALUE=DATE:20260802", "RECURRENCE-ID:20260801T100000Z"):
+  reject_occurrence(lambda: mod.eds_delete_event("cal", "uid", "", "single"))
+  reject_occurrence(lambda: mod.eds_update_event("cal", "uid", "", "One", start, end, False, "", "", "single", "other"))
+  reject_occurrence(lambda: mod.eds_update_event("cal", "uid", "", "One", start, end, False, "", ""))
+assert not any(client.mods for client in clients)
+saved_mutate_cache = mod.mutate_cache
+mod.mutate_cache = lambda action: None
+mod.eds_delete_event("cal", "uid", "20260801T100000Z", "this")
+assert clients[-1].mods == [("uid", "20260801T100000Z", "this")]
+mod.eds_delete_event("cal", "uid", "20260801T100000Z", "all")
+assert clients[-1].mods == [("uid", None, "all")]
+Existing.rule = ""
+mod.eds_delete_event("cal", "uid", "", "single")
+assert clients[-1].get_rids == [None] and clients[-1].mods == [("uid", None, "all")]
+mod.mutate_cache = saved_mutate_cache
 mod.eds_update_event("cal", "uid", "20260801T100000Z", "One", start, end, False, "", "", "this", "cal")
 assert clients[-1].get_rids == ["20260801T100000Z"] and clients[-1].mods == ["this"]
 assert merged[-1][0]["rid"] == "20260801T100000Z" and merged[-1][1] is False
@@ -586,7 +615,52 @@ assert len(created_expanded) == 1 and created_expanded[0]["rid"] == "20260802T12
 del ECal.recur_generate_instances_sync
 mod.component_event = original_component_event
 mod.ical_time_iso = original_time_iso
-print("ok - helper recurrence update scope")' "$ROOT/helper/omarchy-calendar-helper"
+print("ok - helper recurrence update scope")
+
+# Retry a create whose response was lost, using only the fake EDS client.
+class FakeLookupError(Exception):
+  def matches(self, domain, code): return self.args == (domain, code)
+class FakeCalClient(Client):
+  saved = None
+  writes = 0
+  def create_object_sync(self, event, flags, cancel):
+    self.writes += 1
+    self.saved = event
+    return True, event.uid
+  def get_object_sync(self, uid, rid, cancel):
+    if self.saved is None: raise FakeLookupError("eds", "missing")
+    assert uid == self.saved.uid
+    return True, self.saved
+from types import SimpleNamespace
+modules.GLib = SimpleNamespace(Error=FakeLookupError)
+ECal.Client = SimpleNamespace(error_quark=lambda: "eds")
+ECal.ClientError = SimpleNamespace(OBJECT_NOT_FOUND="missing")
+client = FakeCalClient()
+mod.eds_client_for_calendar = lambda key: (modules, object(), Source(), client)
+def build(loaded, uid, title, *args):
+  event = Existing()
+  event.uid, event.title = uid, title
+  return event
+mod.event_component_from_fields = build
+mod.component_event = lambda item, *args: dict(title=item.title, start=start, end=end, allDay=False, location="", description="")
+mod.merge_cache_created_series = lambda *args: None
+def save(title):
+  return mod.eds_create_event("cal", title, start, end, False, "", "", request_id="test-1", retry=True)
+assert save("Original")["uid"] == save("Original")["uid"] == "omarchy-calendar-test-1"
+assert client.writes == 1
+try:
+  save("Different")
+  raise AssertionError("A changed draft was silently treated as saved")
+except ValueError as error:
+  assert "different details" in str(error)
+client.get_object_sync = lambda *args: (False, None)
+try:
+  save("Original")
+  raise AssertionError("An inconclusive lookup must not issue another create")
+except RuntimeError as error:
+  assert "check the previous save" in str(error)
+assert client.writes == 1
+print("ok - retries reconcile existing, missing and uncertain EDS writes")' "$ROOT/helper/omarchy-calendar-helper"
 
 python3 -c 'from importlib.machinery import SourceFileLoader; import sys
 from datetime import UTC, datetime, timedelta

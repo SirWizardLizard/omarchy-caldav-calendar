@@ -27,6 +27,16 @@ The plugin needs Evolution Data Server. If it is not installed, the clock opens 
 - Join Zoom, Google Meet, or Teams from a link on the event
 - Optional desktop reminder 5–30 minutes before timed events
 
+Month view shows up to four events per day. Long titles can use a second line when there's room. Hover over **+N** for the next five events, or click it to browse the whole day's agenda starting at the first hidden event. Choose **Open day** or double-click a date for Day view.
+
+Use **Shift + Arrow** in Month view to select a date. Press **A** for its agenda, **↑** or **↓** to browse, **Enter** for details, and **Esc** to go back. **T** returns to today. Narrow windows temporarily hide the day panel and move the date below the controls.
+
+In Week and Day views, click a group of short meetings to see their individual times and titles. Simultaneous meetings appear side by side. Right-click an event or click a read-only event to see its details, copy them, or join a supported meeting.
+
+Press **N** or choose **Add event** to create an event. If you only have read-only calendars, the clock offers to add a writable calendar. For an overnight event, set the end time earlier than the start and check **Next day**, the end date and the duration before saving.
+
+For recurring events, choose whether to change one occurrence or the entire series. If the calendar cannot identify the occurrence, sync before trying to change it individually. Deleting an event or a series requires confirmation.
+
 <p align="center">
   <img src="screenshots/week.png" alt="Week view" width="480">
 </p>
@@ -49,7 +59,9 @@ Do not use your Apple ID password. Apple requires an app-specific password.
 
 5. **Add CalDAV source**, then **Sync** if events are not there yet
 
-Remove a calendar later from settings. Calendars the plugin did not add, such as Evolution's built-in Personal and Birthdays & Anniversaries, get **Hide** instead. Hiding only affects this plugin: Evolution and other apps still see the calendar. **Show hidden calendars** brings them back.
+In settings, **Disconnect** removes a CalDAV connection from this computer and **Unsubscribe** removes a feed. The server keeps the original events. **Remove local calendar** can permanently delete events stored only on this computer. Each action asks for confirmation.
+
+For calendars added by other apps, **Hide** only changes what this plugin shows. Evolution and other apps still see the calendar. **Show hidden calendars** brings them back.
 
 ## Other CalDAV
 

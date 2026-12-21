@@ -28,6 +28,16 @@ Panel {
   property string createDateKey: todayKey
   property string viewMode: "month"
   property bool creatingEvent: false
+  property real editorReturnY: 0
+  property string draftBaseline: ""
+  property string draftRequestId: ""
+  property var attemptedCalendars: []
+  property bool savePending: false
+  readonly property bool saveBusy: savePending || !!(calendarService && calendarService.savingEvent)
+  readonly property bool writeBusy: saveBusy || !!(calendarService && calendarService.removing)
+  readonly property bool canCreate: !!calendarService && selectedWritableCalendarId() !== ""
+  readonly property bool hasDraft: draftBaseline !== ""
+  readonly property bool saveFailed: hasDraft && !savePending && draftRequestId !== ""
   property var editingEvent: null
   property bool showingSetup: false
   property bool showingSettings: false
@@ -43,9 +53,9 @@ Panel {
   property string createCalendarId: ""
   property string createStartTime: "09:00"
   property string createEndTime: "10:00"
+  readonly property var timing: creatingEvent && !createAllDay ? Model.eventTiming(createDateKey, createStartTime, createEndTime) : null
   property bool createAllDay: false
   property string createMeetingUrl: ""
-  property string createMeetingKind: "none"
   property var createRecurrence: Model.defaultRecurrence(todayKey)
   property string editScope: "this"
   property var contextEvent: null
@@ -71,7 +81,7 @@ Panel {
   readonly property string timeFormat: setting("timeFormat", "12h") === "24h" ? "24h" : "12h"
   readonly property string defaultView: validChoice(setting("defaultView", "month"), ["month", "week", "work-week", "day"], "month")
   readonly property bool showWeekNumbers: setting("showWeekNumbers", true) !== false
-  readonly property bool showDayPanel: setting("showDayPanel", true) !== false
+  readonly property bool showDayPanel: Model.sidebarEnabled(setting("showDayPanel", true))
   readonly property bool needsEdsInstall: calendarService && calendarService.errorCode === "eds-bindings-missing"
   readonly property bool edsLoading: calendarService && calendarService.errorCode === "eds-starting"
   readonly property bool edsStuck: calendarService && calendarService.errorCode === "eds-stuck"
@@ -93,13 +103,23 @@ Panel {
   readonly property var calendarColors: setting("calendarColors", {})
   readonly property var calendarColorPalette: Model.DEFAULT_CALENDAR_COLORS
   readonly property var eventGroups: calendarService ? calendarService.eventsByDay : ({})
-  readonly property var weeks: Model.monthGrid(viewYear, viewMonth, weekStart, todayKey, eventGroups)
+  readonly property int chipFontSize: Math.max(9, Style.font.caption - 1)
+  readonly property int chipLeftInset: Style.space(6)
+  readonly property int chipRightInset: Style.space(3)
   readonly property var selectedEvents: Model.eventsForDay(eventGroups, selectedKey)
   readonly property var viewDays: Model.daysForView(selectedKey, viewMode, weekStart)
   readonly property string provider: setting("provider", "evolution-data-server")
   readonly property string headline: viewMode === "month"
     ? Qt.formatDate(new Date(viewYear, viewMonth, 1), "MMMM yyyy")
+    : viewMode === "day" ? Qt.formatDate(Model.dateFromKey(selectedKey), "ddd, MMM d, yyyy")
     : Model.viewTitle(selectedKey, viewMode, weekStart)
+
+  readonly property color surface: Qt.rgba(Commons.Color.popups.background.r, Commons.Color.popups.background.g, Commons.Color.popups.background.b, 1)
+  readonly property color secondaryText: Model.contrastingForeground(surface, Commons.Color.muted, Commons.Color.foreground)
+
+  function ink(fill) {
+    return Model.contrastingForeground(fill, Commons.Color.foreground, surface)
+  }
 
   function open() {
     if (!appliedDefaultView) {
@@ -113,6 +133,10 @@ Panel {
   }
 
   function close() {
+    writablePrompt.close()
+    confirmation.close()
+    eventMenu.close()
+    agenda.close()
     root.controller.hide()
   }
 
@@ -166,6 +190,12 @@ Panel {
   function refresh(forceSync) {
     root.today = new Date()
     if (!root.selectedKey) root.selectedKey = root.todayKey
+    if (viewMode === "work-week") {
+      selectedKey = Model.workWeekSelection(selectedKey, weekStart)
+      var selected = Model.dateFromKey(selectedKey)
+      viewYear = selected.getFullYear()
+      viewMonth = selected.getMonth()
+    }
     var range = activeRange()
     if (calendarService) calendarService.snapshot(range.start, range.end, provider, forceSync === true)
   }
@@ -197,11 +227,19 @@ Panel {
 
   function setView(mode) {
     viewMode = mode
-    creatingEvent = false
-    editingEvent = null
+    hideEditor()
     showingSetup = false
     showingSettings = false
     refresh()
+  }
+
+  function openDay(key) {
+    if (eventMenu.opened) {
+      closeEventMenu()
+      return
+    }
+    selectedKey = key
+    setView("day")
   }
 
   function dayKey(date) { return Model.keyForDate(date) }
@@ -211,26 +249,7 @@ Panel {
   }
 
   function startCreatingEvent() {
-    createError = ""
-    editingEvent = null
-    showingSetup = false
-    showingSettings = false
-    creatingEvent = true
-    editScope = "all"
-    createDateKey = selectedKey
-    createAllDay = false
-    createMeetingUrl = ""
-    createMeetingKind = "none"
-    createRecurrence = Model.defaultRecurrence(createDateKey)
-    createCalendarId = selectedWritableCalendarId()
-    Qt.callLater(function() {
-      titleField.text = ""
-      root.createStartTime = root.slotValueFromHour(9)
-      root.createEndTime = root.slotValueFromHour(9 + root.fixedEventDurationMinutes / 60)
-      root.createRecurrence = Model.defaultRecurrence(root.createDateKey)
-      locationField.text = ""
-      titleField.forceActiveFocus()
-    })
+    startCreatingEventAt(selectedKey, 9, 9 + fixedEventDurationMinutes / 60)
   }
 
   function timeText(hour, format) {
@@ -242,34 +261,26 @@ Panel {
   }
 
   function startCreatingEventAt(dayKey, startHour, endHour) {
+    if (!canStartDraft()) return
+    if (!canCreate) {
+      writablePrompt.open()
+      return
+    }
     var first = Math.min(startHour, endHour)
     var last = Math.max(startHour, endHour)
-    if (last <= first) last = first + root.fixedEventDurationMinutes / 60
-    root.createDateKey = dayKey
-    root.createAllDay = false
-    root.createMeetingUrl = ""
-    root.createMeetingKind = "none"
-    root.createError = ""
-    root.editingEvent = null
-    root.showingSetup = false
-    root.showingSettings = false
-    root.creatingEvent = true
-    root.editScope = "all"
-    root.createRecurrence = Model.defaultRecurrence(dayKey)
-    root.createCalendarId = root.selectedWritableCalendarId()
-    Qt.callLater(function() {
-      titleField.text = ""
-      root.createStartTime = root.slotValueFromHour(first)
-      root.createEndTime = root.slotValueFromHour(last)
-      root.createRecurrence = Model.defaultRecurrence(dayKey)
-      locationField.text = ""
-      titleField.forceActiveFocus()
-    })
+    if (last <= first) last = first + fixedEventDurationMinutes / 60
+    selectedKey = dayKey
+    startDraft(null, "all", dayKey, slotValueFromHour(first), slotValueFromHour(last))
   }
 
   function beginTimeSelection(dayKey, hour) {
     if (eventMenu.opened) {
       root.closeEventMenu()
+      return
+    }
+    if (writeBusy) return
+    if (!canCreate && !hasDraft) {
+      writablePrompt.open()
       return
     }
     root.draggingTimeSelection = true
@@ -301,6 +312,10 @@ Panel {
     setupUser = ""
     setupPassword = ""
     showingSetup = true
+    Qt.callLater(function() {
+      if (root.showingSetup) calendarScroll.contentY = Math.max(0, Math.min(setupForm.mapToItem(contentWrap, 0, 0).y,
+        calendarScroll.contentHeight - calendarScroll.height))
+    })
   }
 
   function cancelSetup() {
@@ -313,8 +328,7 @@ Panel {
   }
 
   function startSettings() {
-    creatingEvent = false
-    editingEvent = null
+    hideEditor()
     showingSetup = false
     settingsError = ""
     setupError = ""
@@ -516,9 +530,8 @@ Panel {
   }
 
   function joinEvent(event) {
-    var url = event && event.meetingUrl ? String(event.meetingUrl) : ""
-    if (!/^https?:\/\//i.test(url) || !root.bar) return
-    root.bar.run("xdg-open '" + url.replace(/'/g, "") + "'")
+    var url = Model.eventMeeting(event).url
+    if (url) Quickshell.execDetached(["xdg-open", url])
   }
 
   function eventIsRecurring(event) {
@@ -528,7 +541,7 @@ Panel {
   function eventIsReadonly(event) {
     if (!event) return false
     var calendar = calendarService ? calendarService.calendarById(event.calendarId) : null
-    return event.provider === "webcal" || !!(calendar && calendar.readonly === true)
+    return event.provider === "webcal" || Model.readOnlyCalendar(calendar)
   }
 
   function handleEventClick(event, mouse, item) {
@@ -541,19 +554,17 @@ Panel {
       root.openEventMenu(event, item, mouse)
       return
     }
-    if (root.eventIsRecurring(event) || root.eventIsReadonly(event)) {
+    if (root.eventIsRecurring(event) || root.eventIsReadonly(event) || root.writeBusy || (event.meetingUrl && !item.showJoin)) {
       root.openEventMenu(event, item, mouse)
       return
     }
-    root.startEditingEvent(event, "all")
+    root.startEditingEvent(event, "single")
   }
 
   function openEventMenu(event, item, mouse) {
     root.contextEvent = event
-    var pos = item.mapToItem(keyCatcher, mouse.x, mouse.y)
-    eventMenu.x = Math.max(0, Math.min(pos.x, keyCatcher.width - eventMenu.width))
-    eventMenu.y = Math.max(0, Math.min(pos.y, keyCatcher.height - eventMenu.height))
-    eventMenu.open()
+    eventMenu.copied = false
+    eventMenu.showNear(item)
   }
 
   function closeEventMenu() {
@@ -561,12 +572,63 @@ Panel {
     root.contextEvent = null
   }
 
+  function showAgenda(key, anchor, group, first) {
+    agenda.dayKey = key
+    agenda.group = group || null
+    agenda.first = first
+    agenda.showNear(anchor)
+    selectedKey = key
+  }
+
+  function eventWhen(event) {
+    if (!event) return ""
+    var start = Model.eventDateKey(event)
+    var end = event.allDay ? Model.eventDayKeys(event).pop() : Model.localDateKeyFromIso(event.end)
+    var label = Qt.formatDate(Model.dateFromKey(start), "ddd, MMM d, yyyy")
+    if (end && start !== end) {
+      var through = Qt.formatDate(Model.dateFromKey(end), "MMM d, yyyy")
+      if (event.allDay) return label + " – " + through + " · All day"
+      return label + " " + Model.formatTime(event.start, false, timeFormat) + " – " + through + " " + Model.formatTime(event.end, false, timeFormat)
+    }
+    return label + " · " + eventTimeRange(event)
+  }
+
+  function requestEventRemoval(event, scope) {
+    if (writeBusy || eventIsReadonly(event)) return
+    var target = Model.eventScope(event, scope)
+    if (!target) return
+    closeEventMenu()
+    agenda.close()
+    var name = eventCalendarName(event) + "\n" + event.title
+    var details = target === "all" ? "All occurrences of this series will be deleted, including past events."
+      : eventWhen(event) + (target === "this" ? "\nOnly this occurrence will be deleted." : "")
+    confirmation.ask(target === "all" ? "Delete series" : "Delete event", name, details, function() {
+      if (!root.eventIsReadonly(event)) calendarService.deleteEvent(event, target)
+    })
+  }
+
+  function requestCalendarRemoval(calendar) {
+    if (!calendarService || writeBusy || !calendar?.id) return
+    var action = Model.calendarAction(calendar)
+    var id = calendar.id
+    if (action === "Hide") {
+      calendarService.removeCalendar(id)
+      return
+    }
+    var details = action === "Unsubscribe" ? "This removes the subscription and its cached events from this computer. The published feed stays available."
+      : action === "Disconnect" ? "This removes the connection and its cached events from this computer. The remote account and calendar remain on the server."
+      : "This calendar and its events will be removed from this computer. Local events may be lost permanently."
+    confirmation.ask(action, Model.calendarDisplayName(calendar, root.draftCalendarNames), details, function() {
+      if (calendarService.calendarById(id)) calendarService.removeCalendar(id)
+    })
+  }
+
   function writableCalendarOptions() {
     var result = []
     if (!calendarService) return result
     for (var i = 0; i < calendarService.calendars.length; i++) {
       var calendar = calendarService.calendars[i]
-      if (calendar && calendar.readonly !== true) result.push({ value: calendar.id, label: Model.calendarChoiceLabel(calendar, showingSettings ? draftCalendarNames : calendarNames) })
+      if (calendar && !Model.readOnlyCalendar(calendar)) result.push({ value: calendar.id, label: Model.calendarChoiceLabel(calendar, showingSettings ? draftCalendarNames : calendarNames) })
     }
     return result
   }
@@ -580,7 +642,7 @@ Panel {
     if (defaultCalendarId !== "" && calendarService) {
       for (var i = 0; i < calendarService.calendars.length; i++) {
         var calendar = calendarService.calendars[i]
-        if (calendar && calendar.id === defaultCalendarId && calendar.readonly !== true) return calendar.id
+        if (calendar && calendar.id === defaultCalendarId && !Model.readOnlyCalendar(calendar)) return calendar.id
       }
     }
     return calendarService ? calendarService.defaultWritableCalendarId() : ""
@@ -619,40 +681,88 @@ Panel {
     setupPassword = ""
   }
 
-  function cancelCreatingEvent() {
+  // The form owns one in-memory draft, even while hidden or awaiting the helper.
+  function draftSignature() {
+    return JSON.stringify([titleField.text, createDateKey, createAllDay, createStartTime,
+      createEndTime, createMeetingUrl, locationField.text, createCalendarId, createRecurrence])
+  }
+
+  function showEditor() {
+    showingSetup = false
+    showingSettings = false
+    if (!creatingEvent) editorReturnY = calendarScroll.contentY
+    creatingEvent = true
+    calendarScroll.cancelFlick()
+    calendarScroll.contentY = 0
+    Qt.callLater(function() { if (root.creatingEvent) titleField.forceActiveFocus() })
+  }
+
+  function hideEditor(discard) {
+    if (!creatingEvent) return
     creatingEvent = false
+    if (!savePending && (discard || (!saveFailed && draftSignature() === draftBaseline))) clearDraft()
+    Qt.callLater(function() {
+      if (root.creatingEvent || root.showingSettings) return
+      calendarScroll.cancelFlick()
+      calendarScroll.contentY = Math.max(0, Math.min(root.editorReturnY, calendarScroll.contentHeight - calendarScroll.height))
+      keyCatcher.forceActiveFocus()
+    })
+  }
+
+  function clearDraft() {
+    draftBaseline = ""
+    draftRequestId = ""
+    attemptedCalendars = []
     editingEvent = null
-    createRecurrence = Model.defaultRecurrence(selectedKey)
-    createAllDay = false
-    createMeetingUrl = ""
-    createMeetingKind = "none"
     createError = ""
-    Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
+    titleField.text = ""
+    locationField.text = ""
+    createMeetingUrl = ""
+    createRecurrence = Model.defaultRecurrence(selectedKey)
+  }
+
+  function cancelCreatingEvent() {
+    if (savePending) return
+    if (saveFailed && calendarService && calendarService.errorMessage === createError)
+      calendarService.dismissSaveError()
+    hideEditor(true)
+  }
+
+  function canStartDraft() {
+    if (writeBusy) return false
+    if (!hasDraft || (!saveFailed && draftSignature() === draftBaseline)) return true
+    showEditor()
+    return false
+  }
+
+  function startDraft(event, scope, key, start, end) {
+    createError = ""
+    editingEvent = event
+    editScope = scope
+    createDateKey = key
+    createAllDay = !!(event && event.allDay)
+    createCalendarId = (event && event.calendarId) || selectedWritableCalendarId()
+    createStartTime = start
+    createEndTime = end
+    createRecurrence = Model.defaultRecurrence(key)
+    createMeetingUrl = (event && event.meetingUrl) || ""
+    titleField.text = (event && event.title) || ""
+    locationField.text = (event && event.location) || ""
+    draftBaseline = draftSignature()
+    showEditor()
   }
 
   function startEditingEvent(event, scope) {
-    if (!event) return
-    if (event.status === "saving" || !event.uid || root.eventIsReadonly(event)) return
-    createError = ""
-    showingSetup = false
-    showingSettings = false
-    editingEvent = event
-    editScope = scope || (root.eventIsRecurring(event) ? "this" : "all")
-    selectedKey = (event.allDay ? Model.eventDateKey(event) : Model.localDateKeyFromIso(event.start)) || selectedKey
-    createDateKey = selectedKey
-    createAllDay = event.allDay === true
-    createCalendarId = event.calendarId || selectedWritableCalendarId()
-    creatingEvent = true
-    Qt.callLater(function() {
-      titleField.text = event.title || ""
-      root.createStartTime = event.allDay ? "09:00" : root.slotValueFromIso(event.start)
-      root.createEndTime = event.allDay ? "10:00" : root.slotValueFromIso(event.end)
-      root.createRecurrence = Model.defaultRecurrence(root.createDateKey)
-      locationField.text = event.location || ""
-      root.createMeetingUrl = event.meetingUrl || ""
-      root.createMeetingKind = event.meetingUrl ? "link" : "none"
-      titleField.forceActiveFocus()
-    })
+    scope = Model.eventScope(event, scope)
+    if (!scope) return
+    if (!event || event.status === "saving" || !event.uid || eventIsReadonly(event) || !canStartDraft()) return
+    var key = Model.eventDateKey(event) || selectedKey
+    // An overnight event may have started outside the displayed range.
+    if (viewMode === "month" || viewDays.some(function(day) { return Model.keyForDate(day) === key }))
+      selectedKey = key
+    startDraft(event, scope, key,
+      event.allDay ? "09:00" : slotValueFromIso(event.start),
+      event.allDay ? "10:00" : slotValueFromIso(event.end))
   }
 
   function setCreateDate(key) {
@@ -714,10 +824,10 @@ Panel {
   }
 
   function commitCreatingEvent() {
-    if (!creatingEvent) return
+    if (!creatingEvent || writeBusy) return
     createDateKey = Model.nextOccurrenceDate(createDateKey, createRecurrence)
-    var startIso = createAllDay ? createDateKey : Model.dateTimeIso(createDateKey, createStartTime)
-    var endIso = createAllDay ? Model.nextDateKey(createDateKey) : Model.endDateTimeIso(createDateKey, createStartTime, createEndTime)
+    var startIso = createAllDay ? createDateKey : timing?.start
+    var endIso = createAllDay ? Model.nextDateKey(createDateKey) : timing?.end
     if (!startIso || !endIso) {
       createError = createAllDay ? "Choose a date." : (createStartTime === createEndTime ? "End time must be after start time." : "Choose a start and end time.")
       return
@@ -727,7 +837,7 @@ Panel {
       return
     }
     var calendarId = editingEvent ? editingEvent.calendarId : (createCalendarId || selectedWritableCalendarId())
-    if (!calendarId) {
+    if (!calendarId || !canCreate || Model.readOnlyCalendar(calendarService.calendarById(createCalendarId || calendarId))) {
       createError = "No writable calendar is available."
       return
     }
@@ -738,8 +848,6 @@ Panel {
       return
     }
     var meetingUrl = meeting.url
-    root.createMeetingUrl = meetingUrl
-    root.createMeetingKind = meetingUrl ? "link" : "none"
     var location = locationField.text
     if (meetingUrl && location.indexOf(meetingUrl) < 0 && location.indexOf(meetingInput) < 0) location = location ? (location + " · " + meetingUrl) : meetingUrl
     var service = calendarService
@@ -747,16 +855,39 @@ Panel {
     var title = titleField.text
     var recurrence = Model.serializeRecurrence(root.createRecurrence)
     var allDay = createAllDay
-    var meetingKind = root.createMeetingKind
+    var meetingKind = meetingUrl ? "link" : "none"
     var scope = root.editScope
-    var destinationCalendarId = createCalendarId
-    creatingEvent = false
-    editingEvent = null
+    var destinationCalendarId = createCalendarId || calendarId
+    savePending = true
+    if (!draftRequestId) draftRequestId = Date.now() + "-" + Math.random().toString(36).slice(2)
     createError = ""
+    hideEditor()
     Qt.callLater(function() {
-      if (editedEvent) service.updateEvent(editedEvent, title, startIso, endIso, location, editedEvent.description || "", scope, allDay, destinationCalendarId, meetingUrl, meetingKind)
-      else service.createEvent(calendarId, title, startIso, endIso, location, "", recurrence, allDay, meetingUrl, meetingKind)
+      if (!service || service !== root.calendarService || service.savingEvent) {
+        root.finishSave(false, "Calendar service unavailable. Try again.")
+        return
+      }
+      var previous = root.attemptedCalendars
+      if (previous.indexOf(destinationCalendarId) < 0)
+        root.attemptedCalendars = previous.concat([destinationCalendarId])
+      if (editedEvent)
+        service.updateEvent(editedEvent, title, startIso, endIso, location, editedEvent.description || "",
+          scope, allDay, destinationCalendarId, meetingUrl, meetingKind, root.draftRequestId, previous)
+      else
+        service.createEvent(calendarId, title, startIso, endIso, location, "", recurrence,
+          allDay, meetingUrl, meetingKind, root.draftRequestId, previous)
     })
+  }
+
+  function finishSave(ok, message) {
+    if (!savePending) return
+    savePending = false
+    if (ok) {
+      clearDraft()
+      return
+    }
+    createError = message || "Could not save the event."
+    if (!showingSettings && !showingSetup) showEditor()
   }
 
   function openEvolution() {
@@ -801,9 +932,11 @@ Panel {
 
   Connections {
     target: calendarService
+    function onCalendarRemoved(id) {
+      if (root.draftDefaultCalendarId === id) root.draftDefaultCalendarId = ""
+    }
     function onEventSaved(ok, message) {
-      if (ok || root.creatingEvent) return
-      root.createError = message || "Could not save the event."
+      root.finishSave(ok, message)
     }
     function onSetupFinished(ok, message) {
       if (ok) {
@@ -826,9 +959,9 @@ Panel {
     bar: root.bar
     open: root.opened
     centerOnBar: true
-    focusTarget: keyCatcher
+    focusTarget: root.creatingEvent ? titleField : keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(root.compactEds ? 640 : (root.showDayPanel ? 1080 : 860)))
-    contentHeight: panel.fittedContentHeight(calendarScroll.contentHeight)
+    contentHeight: panel.fittedContentHeight(calendarScroll.anchors.topMargin + calendarScroll.contentHeight)
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -836,6 +969,17 @@ Panel {
       blocked: root.creatingEvent || root.showingSetup || root.showingSettings
       onMoveRequested: function(dx, dy) {
         if (root.showingSettings) return
+        if (keyCatcher.shiftHeld && root.viewMode === "month") {
+          var date = Model.dateFromKey(root.selectedKey)
+          date.setDate(date.getDate() + dx + 7 * dy)
+          root.selectedKey = Model.keyForDate(date)
+          if (date.getMonth() !== root.viewMonth || date.getFullYear() !== root.viewYear) {
+            root.viewMonth = date.getMonth()
+            root.viewYear = date.getFullYear()
+            root.refresh()
+          }
+          return
+        }
         if (dx !== 0) root.movePeriod(dx)
         if (dy !== 0 && root.viewMode === "month") root.movePeriod(dy * 12)
       }
@@ -847,15 +991,146 @@ Panel {
         if (t === "[") root.movePeriod(-1)
         else if (t === "]") root.movePeriod(1)
         else if (t === "t" || t === "T") root.goToToday()
-        else if (t === "n" || t === "N") root.creatingEvent && !root.editingEvent ? root.cancelCreatingEvent() : root.startCreatingEvent()
+        else if (t === "a" || t === "A") {
+          var rows = root.viewMode === "month" ? monthViewRoot.preview.rows : 0
+          root.showAgenda(root.selectedKey, null, null, root.selectedEvents.length > rows ? rows : 0)
+        }
+        else if (t === "n" || t === "N") root.creatingEvent ? root.hideEditor() : root.startCreatingEvent()
         else if (t === "m" || t === "M") root.setView("month")
         else if (t === "d" || t === "D") root.setView("day")
         else if (t === "w" || t === "W") root.setView("week")
       }
 
+      Item {
+        id: navigation
+        visible: !root.showingSettings && !root.compactEds
+        width: calendarColumn.width
+        anchors.horizontalCenter: parent.horizontalCenter
+        readonly property real between: actionControls.x - viewControls.width - Style.space(16)
+        readonly property real titleWidth: Math.ceil(headlineText.implicitWidth) + previousButton.width + nextButton.width + Style.space(8)
+        readonly property bool stacked: between < Math.max(Style.space(284), titleWidth)
+        readonly property int controlsHeight: Math.max(viewControls.implicitHeight, actionControls.implicitHeight, settingsTopButton.implicitHeight)
+        readonly property real centerY: stacked ? controlsHeight / 2 : height / 2
+        height: stacked ? controlsHeight + Style.space(6) + titleNav.height : Math.max(controlsHeight, titleNav.height)
+
+        Row {
+          id: viewControls
+          anchors.left: parent.left
+          y: navigation.centerY - height / 2
+          spacing: Style.space(4)
+          ViewButton { text: "Month"; selected: root.viewMode === "month"; onClicked: root.setView("month"); onDoubleClicked: { root.setView("month"); root.goToToday() } }
+          ViewButton { text: "Week"; selected: root.viewMode === "week"; onClicked: root.setView("week"); onDoubleClicked: { root.setView("week"); root.goToToday() } }
+          ViewButton { text: "Work week"; selected: root.viewMode === "work-week"; onClicked: root.setView("work-week"); onDoubleClicked: { root.setView("work-week"); root.goToToday() } }
+          ViewButton { text: "Day"; selected: root.viewMode === "day"; onClicked: root.setView("day"); onDoubleClicked: { root.setView("day"); root.goToToday() } }
+        }
+
+        Item {
+          id: titleNav
+          width: Math.min(Math.max(Style.space(350), navigation.titleWidth), navigation.stacked ? parent.width : navigation.between)
+          height: Math.max(previousButton.implicitHeight, titleColumn.implicitHeight, nextButton.implicitHeight)
+          x: navigation.stacked ? (parent.width - width) / 2 : (viewControls.width + actionControls.x - width) / 2
+          y: navigation.stacked ? navigation.height - height : navigation.centerY - height / 2
+
+          PanelActionButton {
+            id: previousButton
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: "‹"
+            tooltipText: "Previous"
+            onClicked: root.movePeriod(-1)
+          }
+          Column {
+            id: titleColumn
+            anchors.left: previousButton.right
+            anchors.right: nextButton.left
+            anchors.leftMargin: Style.space(4)
+            anchors.rightMargin: Style.space(4)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(2)
+
+            Text {
+              id: headlineText
+              width: parent.width
+              text: root.headline
+              color: Commons.Color.foreground
+              horizontalAlignment: Text.AlignHCenter
+              elide: Text.ElideRight
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.heading
+              font.bold: true
+
+              MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onDoubleClicked: root.goToToday()
+              }
+            }
+            Text {
+              width: parent.width
+              text: calendarService ? ((calendarService.syncing ? "Syncing" : (calendarService.lastSyncText === "Cached" || calendarService.lastSyncText === "Never synced" ? calendarService.lastSyncText : "Synced " + calendarService.lastSyncText)) + " · " + calendarService.calendars.length + " calendars") : "Calendar service not loaded"
+              color: root.secondaryText
+              horizontalAlignment: Text.AlignHCenter
+              elide: Text.ElideRight
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+          PanelActionButton {
+            id: nextButton
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: "›"
+            tooltipText: "Next"
+            onClicked: root.movePeriod(1)
+          }
+        }
+
+        Row {
+          id: actionControls
+          anchors.right: dayPanelToggle.left
+          anchors.rightMargin: Style.space(8)
+          y: navigation.centerY - height / 2
+          spacing: Style.space(6)
+          Button { text: "Today"; tooltipText: "Go to today (T)"; onClicked: root.goToToday() }
+          Button { id: syncButton; text: "Sync"; tooltipText: "Sync now"; onClicked: root.refresh(true) }
+          Button {
+            text: root.saveBusy ? "Saving…" : root.creatingEvent ? "Hide draft" : root.hasDraft ? "Review draft" : "Add event"
+            bordered: true
+            enabled: !root.writeBusy && (root.hasDraft || !!calendarService)
+            tooltipText: root.hasDraft || root.canCreate ? "" : "Add a writable calendar"
+            selected: root.hasDraft
+            onClicked: root.creatingEvent ? root.hideEditor() : root.startCreatingEvent()
+          }
+        }
+
+        PanelActionButton {
+          id: dayPanelToggle
+          visible: !root.showingSettings
+          anchors.right: settingsTopButton.left
+          anchors.rightMargin: Style.space(4)
+          y: navigation.centerY - height / 2
+          iconText: "\uebf4"
+          tooltipText: !root.showDayPanel ? "Show day panel" : dayPanel.visible ? "Hide day panel" : "Day panel enabled when space allows"
+          bordered: dayPanel.visible
+          onClicked: root.toggleDayPanel()
+        }
+
+        PanelActionButton {
+          id: settingsTopButton
+          anchors.right: parent.right
+          y: navigation.centerY - height / 2
+          iconText: "󰒓"
+          tooltipText: root.showingSettings ? "Close settings" : "CalDav Calendar settings"
+          bordered: root.showingSettings
+          onClicked: root.toggleSettings()
+        }
+      }
+
       Flickable {
         id: calendarScroll
         anchors.fill: parent
+        anchors.topMargin: navigation.visible ? navigation.height + calendarColumn.spacing : 0
         contentWidth: width
         contentHeight: contentWrap.height
         clip: true
@@ -872,120 +1147,11 @@ Panel {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: Style.space(12)
 
-            Item {
-              visible: !root.showingSettings && !root.compactEds
-              width: parent.width
-              height: Math.max(viewControls.implicitHeight, titleColumn.implicitHeight, actionControls.implicitHeight, settingsTopButton.implicitHeight)
-
-              Row {
-                id: viewControls
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(4)
-                ViewButton { text: "Month"; selected: root.viewMode === "month"; onClicked: root.setView("month"); onDoubleClicked: { root.setView("month"); root.goToToday() } }
-                ViewButton { text: "Week"; selected: root.viewMode === "week"; onClicked: root.setView("week"); onDoubleClicked: { root.setView("week"); root.goToToday() } }
-                ViewButton { text: "Work week"; selected: root.viewMode === "work-week"; onClicked: root.setView("work-week"); onDoubleClicked: { root.setView("work-week"); root.goToToday() } }
-                ViewButton { text: "Day"; selected: root.viewMode === "day"; onClicked: root.setView("day"); onDoubleClicked: { root.setView("day"); root.goToToday() } }
-              }
-
-              Item {
-                id: titleNav
-                width: Style.space(260)
-                height: Math.max(previousButton.implicitHeight, titleColumn.implicitHeight, nextButton.implicitHeight)
-                anchors.horizontalCenter: parent.horizontalCenter
-                anchors.verticalCenter: parent.verticalCenter
-
-                PanelActionButton {
-                  id: previousButton
-                  anchors.left: parent.left
-                  anchors.verticalCenter: parent.verticalCenter
-                  iconText: "‹"
-                  tooltipText: "Previous"
-                  onClicked: root.movePeriod(-1)
-                }
-                Column {
-                  id: titleColumn
-                  anchors.left: previousButton.right
-                  anchors.right: nextButton.left
-                  anchors.leftMargin: Style.space(4)
-                  anchors.rightMargin: Style.space(4)
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(2)
-
-                  Text {
-                    width: parent.width
-                    text: root.headline
-                    color: Commons.Color.foreground
-                    horizontalAlignment: Text.AlignHCenter
-                    elide: Text.ElideRight
-                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                    font.pixelSize: Style.font.heading
-                    font.bold: true
-
-                    MouseArea {
-                      anchors.fill: parent
-                      hoverEnabled: true
-                      cursorShape: Qt.PointingHandCursor
-                      onDoubleClicked: root.goToToday()
-                    }
-                  }
-                  Text {
-                    width: parent.width
-                    text: calendarService ? ((calendarService.syncing ? "Syncing" : (calendarService.lastSyncText === "Cached" || calendarService.lastSyncText === "Never synced" ? calendarService.lastSyncText : "Synced " + calendarService.lastSyncText)) + " · " + calendarService.calendars.length + " calendars") : "Calendar service not loaded"
-                    color: Commons.Color.muted
-                    horizontalAlignment: Text.AlignHCenter
-                    elide: Text.ElideRight
-                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                    font.pixelSize: Style.font.bodySmall
-                  }
-                }
-                PanelActionButton {
-                  id: nextButton
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  iconText: "›"
-                  tooltipText: "Next"
-                  onClicked: root.movePeriod(1)
-                }
-              }
-
-              Row {
-                id: actionControls
-                anchors.right: dayPanelToggle.left
-                anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(6)
-                Button { id: syncButton; text: "Sync"; tooltipText: "Sync now"; onClicked: root.refresh(true) }
-                Button { text: "Add event"; bordered: true; enabled: calendarService && root.selectedWritableCalendarId() !== ""; selected: root.creatingEvent && !root.editingEvent; onClicked: root.creatingEvent && !root.editingEvent ? root.cancelCreatingEvent() : root.startCreatingEvent() }
-              }
-
-              PanelActionButton {
-                id: dayPanelToggle
-                visible: !root.showingSettings
-                anchors.right: settingsTopButton.left
-                anchors.rightMargin: Style.space(4)
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "\uebf4"
-                tooltipText: root.showDayPanel ? "Hide day panel" : "Show day panel"
-                bordered: root.showDayPanel
-                onClicked: root.toggleDayPanel()
-              }
-
-              PanelActionButton {
-                id: settingsTopButton
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "󰒓"
-                tooltipText: root.showingSettings ? "Close settings" : "CalDav Calendar settings"
-                bordered: root.showingSettings
-                onClicked: root.toggleSettings()
-              }
-            }
-
             SettingsPage { visible: root.showingSettings; width: parent.width }
 
             Rectangle {
               visible: root.creatingEvent && !root.showingSettings
+              Keys.onEscapePressed: root.hideEditor()
               width: parent.width
               height: createForm.implicitHeight + Style.space(20)
               radius: Style.cornerRadius
@@ -1012,7 +1178,8 @@ Panel {
 
                 TextField { id: titleField; width: parent.width; placeholderText: "Add title"; onAccepted: root.commitCreatingEvent() }
 
-                Row {
+                Flow {
+                  width: parent.width
                   spacing: Style.space(12)
                   DatePicker {
                     label: "Date"
@@ -1041,10 +1208,9 @@ Panel {
                   }
                   Text {
                     visible: !root.createAllDay
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: Style.space(6)
+                    topPadding: Style.space(23)
                     text: "–"
-                    color: Commons.Color.muted
+                    color: root.secondaryText
                     font.family: root.bar ? root.bar.fontFamily : Style.font.family
                     font.pixelSize: Style.font.body
                   }
@@ -1053,6 +1219,28 @@ Panel {
                     label: "End"
                     value: root.createEndTime
                     onChanged: function(value) { root.createEndTime = value }
+                  }
+                  Column {
+                    visible: !!root.timing
+                    spacing: Style.space(4)
+                    readonly property bool overnight: !!root.timing && root.timing.endKey !== root.createDateKey
+                    Text {
+                      text: parent.overnight ? "Next day" : "Duration"
+                      color: Commons.Color.foreground
+                      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                    Text {
+                      text: !root.timing ? "" : (parent.overnight
+                        ? Qt.formatDate(Model.dateFromKey(root.timing.endKey), "MMM d, yyyy") + " · " : "")
+                        + Model.durationLabel(root.timing.minutes)
+                      height: Style.spacing.controlHeight
+                      verticalAlignment: Text.AlignVCenter
+                      color: Commons.Color.foreground
+                      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                      font.pixelSize: Style.font.bodySmall
+                    }
                   }
                 }
 
@@ -1436,8 +1624,8 @@ Panel {
                     id: createActions
                     anchors.right: parent.right
                     spacing: Style.space(8)
-                    Button { text: "Cancel"; onClicked: root.cancelCreatingEvent() }
-                    Button { text: root.editingEvent ? "Save" : "Create"; selected: true; onClicked: root.commitCreatingEvent() }
+                    Button { text: root.saveFailed ? "Discard" : "Cancel"; onClicked: root.cancelCreatingEvent() }
+                    Button { text: root.saveFailed ? "Retry" : root.editingEvent ? "Save" : "Create"; selected: true; enabled: !root.saveBusy; onClicked: root.commitCreatingEvent() }
                   }
                 }
               }
@@ -1445,6 +1633,7 @@ Panel {
 
             Text {
               visible: !root.showingSettings && calendarService && calendarService.status === "error" && !root.compactEds
+                && !(root.saveFailed && calendarService.errorMessage === root.createError)
               width: parent.width
               text: calendarService ? calendarService.errorMessage : ""
               textFormat: Text.PlainText
@@ -1457,7 +1646,7 @@ Panel {
               visible: !root.showingSettings && root.edsLoading
               width: parent.width
               text: "Starting Evolution Data Server…"
-              color: Commons.Color.muted
+              color: root.secondaryText
               wrapMode: Text.WordWrap
               font.family: root.bar ? root.bar.fontFamily : Style.font.family
               font.pixelSize: Style.font.body
@@ -1626,7 +1815,7 @@ Panel {
               }
               DayPanel {
                 id: dayPanel
-                visible: root.showDayPanel
+                visible: root.showDayPanel && keyCatcher.width >= Style.space(930) && !navigation.stacked
                 width: Style.space(250)
                 height: parent.children[0].height
               }
@@ -1635,66 +1824,306 @@ Panel {
         }
       }
 
-      Popup {
-        id: eventMenu
-        padding: Style.space(4)
-        modal: false
-        dim: false
-        focus: true
-        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+      CalendarPopup {
+        id: writablePrompt
+        contentItem: Column {
+          spacing: Style.space(12)
+          PopupLabel { text: "Add a writable calendar"; font.bold: true }
+          PopupLabel { text: "To create events, connect a CalDAV account or add a calendar on this computer." }
+          Row {
+            anchors.right: parent.right
+            spacing: Style.space(8)
+            Button { text: "Cancel"; focusable: true; onClicked: writablePrompt.close() }
+            Button {
+              text: "Add calendar"
+              selected: true
+              focusable: true
+              onClicked: {
+                writablePrompt.close()
+                root.startSettings()
+                root.startSetup()
+              }
+            }
+          }
+        }
+      }
 
-        background: Rectangle {
-          color: Commons.Color.popups.background
-          border.color: Commons.Color.accent
-          border.width: 1
-          radius: Style.cornerRadius
+      CalendarPopup {
+        id: confirmation
+        property string action
+        property string subject
+        property string explanation
+        property var commit: null
+
+        function ask(label, name, details, callback) {
+          if (visible || root.writeBusy) return
+          action = label
+          subject = name
+          explanation = details
+          commit = callback
+          open()
         }
 
-        Column {
-          spacing: Style.space(2)
-          EventMenuItem {
-            visible: !!(root.contextEvent && root.contextEvent.meetingUrl)
-            text: "Join " + Model.meetingProviderLabel(root.contextEvent ? root.contextEvent.meetingProvider : "")
-            onClicked: {
-              var event = root.contextEvent
-              root.closeEventMenu()
-              root.joinEvent(event)
+        function accept() {
+          if (!opened || !commit || root.writeBusy || !calendarService) return
+          var run = commit
+          commit = null
+          close()
+          run()
+        }
+
+        onOpened: cancelRemoval.forceActiveFocus()
+        onClosed: commit = null
+        contentItem: Column {
+          spacing: Style.space(10)
+          PopupLabel { text: confirmation.action + "?"; font.bold: true; font.pixelSize: Style.font.heading }
+          PopupLabel { text: confirmation.subject; font.bold: true; maximumLineCount: 6; elide: Text.ElideRight }
+          PopupLabel { text: confirmation.explanation }
+          Row {
+            anchors.right: parent.right
+            spacing: Style.space(8)
+            Button { id: cancelRemoval; text: "Cancel"; focusable: true; onClicked: confirmation.close() }
+            Button {
+              text: confirmation.action
+              focusable: true
+              bordered: true
+              foreground: Commons.Color.urgent
+              enabled: !root.writeBusy && !!confirmation.commit
+              onClicked: confirmation.accept()
             }
           }
-          EventMenuItem {
-            visible: !root.eventIsReadonly(root.contextEvent)
-            text: root.eventIsRecurring(root.contextEvent) ? "Edit this event" : "Edit"
-            onClicked: {
-              var event = root.contextEvent
-              root.closeEventMenu()
-              root.startEditingEvent(event, "this")
+        }
+      }
+
+      CalendarPopup {
+        id: agenda
+        property string dayKey: ""
+        property int first: 0
+        property var group: null
+        readonly property var entries: group || Model.eventsForDay(root.eventGroups, dayKey)
+
+        onOpened: {
+          agendaList.currentIndex = Math.min(first, entries.length - 1)
+          if (agendaList.currentIndex >= 0) agendaList.positionViewAtIndex(agendaList.currentIndex, ListView.Beginning)
+          agendaList.forceActiveFocus()
+        }
+        onClosed: {
+          group = null
+          if (!root.creatingEvent && !confirmation.visible) keyCatcher.forceActiveFocus()
+        }
+
+        contentItem: Column {
+          spacing: Style.space(8)
+          Item {
+            width: parent.width
+            height: openDayAction.height
+            PopupLabel {
+              anchors.verticalCenter: parent.verticalCenter
+              width: Math.max(0, parent.width - openDayAction.width - Style.space(8))
+              text: agenda.dayKey ? Qt.formatDate(Model.dateFromKey(agenda.dayKey), "ddd, MMM d, yyyy") : ""
+              font.bold: true
+            }
+            Button {
+              id: openDayAction
+              anchors.right: parent.right
+              text: "Open day"
+              focusable: true
+              bordered: true
+              onClicked: { agenda.close(); root.openDay(agenda.dayKey) }
             }
           }
-          EventMenuItem {
-            visible: root.eventIsRecurring(root.contextEvent) && !root.eventIsReadonly(root.contextEvent)
-            text: "Edit all events"
-            onClicked: {
-              var event = root.contextEvent
-              root.closeEventMenu()
-              root.startEditingEvent(event, "all")
+          PopupLabel { visible: !agenda.entries.length; text: "No events for this day." }
+          ListView {
+            id: agendaList
+            readonly property int rowSize: Style.space(52)
+            width: parent.width
+            height: Math.max(0, Math.min(keyCatcher.height - Style.space(130), rowSize * Math.min(count, 6)))
+            clip: true
+            model: agenda.entries
+            boundsBehavior: Flickable.StopAtBounds
+            keyNavigationEnabled: true
+            Keys.onReturnPressed: if (currentItem) currentItem.inspect()
+            Keys.onEnterPressed: if (currentItem) currentItem.inspect()
+            Keys.onSpacePressed: if (currentItem) currentItem.inspect()
+            ScrollBar.vertical: ScrollBar {}
+            delegate: Rectangle {
+              id: agendaRow
+              required property int index
+              required property var modelData
+              width: agendaList.width
+              height: agendaList.rowSize
+              radius: Style.cornerRadius
+              color: ListView.isCurrentItem || rowMouse.containsMouse
+                ? Qt.tint(root.surface, Util.alpha(Commons.Color.accent, 0.18)) : root.surface
+              border.color: ListView.isCurrentItem ? Commons.Color.accent : "transparent"
+              function inspect() {
+                agendaList.currentIndex = index
+                root.openEventMenu(modelData, agendaRow)
+              }
+              Rectangle {
+                x: Style.space(6)
+                anchors.verticalCenter: parent.verticalCenter
+                height: parent.height - Style.space(16)
+                width: Style.space(4)
+                color: root.eventColor(agendaRow.modelData)
+              }
+              Column {
+                anchors.verticalCenter: parent.verticalCenter
+                x: Style.space(18)
+                width: parent.width - Style.space(32)
+                spacing: Style.space(3)
+                PopupLabel {
+                  text: agendaRow.modelData.title
+                  font.bold: true
+                  color: root.ink(agendaRow.color)
+                  maximumLineCount: 1
+                  elide: Text.ElideRight
+                }
+                PopupLabel {
+                  text: root.eventTimeRange(agendaRow.modelData) + " · " + root.eventCalendarName(agendaRow.modelData)
+                  font.pixelSize: Style.font.bodySmall
+                  color: root.ink(agendaRow.color)
+                  maximumLineCount: 1
+                  elide: Text.ElideRight
+                }
+              }
+              MouseArea {
+                id: rowMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: agendaRow.inspect()
+              }
             }
           }
-          EventMenuItem {
-            visible: !root.eventIsReadonly(root.contextEvent)
-            text: root.eventIsRecurring(root.contextEvent) ? "Remove this event" : "Remove"
-            onClicked: {
-              var event = root.contextEvent
-              root.closeEventMenu()
-              if (calendarService) calendarService.deleteEvent(event, "this")
+          PopupLabel {
+            visible: agenda.entries.length > 0
+            text: (agendaList.currentIndex + 1) + " of " + agenda.entries.length + "    ↑ ↓  Browse    Enter  Details"
+            font.pixelSize: Style.font.caption
+            color: root.secondaryText
+          }
+        }
+      }
+
+      CalendarPopup {
+        id: eventMenu
+        property bool copied: false
+        readonly property var entry: root.contextEvent
+        readonly property bool series: root.eventIsRecurring(entry)
+        readonly property bool editable: !!entry?.uid && !root.eventIsReadonly(entry) && entry.status !== "saving"
+        readonly property bool instance: !!Model.eventScope(entry, "this")
+        readonly property var meeting: Model.eventMeeting(entry)
+
+        function edit(scope) {
+          var event = entry
+          root.closeEventMenu()
+          agenda.close()
+          root.startEditingEvent(event, scope)
+        }
+        onOpened: copyButton.forceActiveFocus()
+        onClosed: {
+          root.contextEvent = null
+          if (agenda.visible) agendaList.forceActiveFocus()
+        }
+        contentItem: Column {
+          spacing: Style.space(10)
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
+            Rectangle {
+              width: Style.space(8)
+              height: width
+              radius: width / 2
+              anchors.verticalCenter: parent.verticalCenter
+              color: root.eventColor(eventMenu.entry)
+            }
+            PopupLabel {
+              width: parent.width - Style.space(16)
+              text: root.eventCalendarName(eventMenu.entry) + (root.eventIsReadonly(eventMenu.entry) ? " · Read-only" : "")
+              font.pixelSize: Style.font.bodySmall
+              maximumLineCount: 2
+              elide: Text.ElideRight
             }
           }
-          EventMenuItem {
-            visible: root.eventIsRecurring(root.contextEvent) && !root.eventIsReadonly(root.contextEvent)
-            text: "Remove all events"
-            onClicked: {
-              var event = root.contextEvent
-              root.closeEventMenu()
-              if (calendarService) calendarService.deleteEvent(event, "all")
+          Flickable {
+            width: parent.width
+            height: Math.min(eventInfo.implicitHeight, Math.max(Style.space(64), keyCatcher.height - Style.space(260)))
+            contentHeight: eventInfo.implicitHeight
+            contentWidth: width
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            onVisibleChanged: if (visible) contentY = 0
+            ScrollBar.vertical: ScrollBar {}
+            Column {
+              id: eventInfo
+              width: parent.width - Style.space(8)
+              spacing: Style.space(6)
+              PopupLabel { text: eventMenu.entry?.title || ""; font.bold: true; font.pixelSize: Style.font.heading }
+              PopupLabel { text: root.eventWhen(eventMenu.entry) }
+              PopupLabel { text: eventMenu.entry?.location || ""; visible: text !== "" }
+              PopupLabel {
+                visible: eventMenu.editable && eventMenu.series && !eventMenu.instance
+                text: "Sync to identify this occurrence. Only series actions are available."
+              }
+            }
+          }
+
+          TextEdit {
+            id: copyBuffer
+            visible: false
+            textFormat: TextEdit.PlainText
+            text: [eventMenu.entry?.title, root.eventWhen(eventMenu.entry), root.eventCalendarName(eventMenu.entry),
+              eventMenu.entry?.location, eventMenu.meeting.url].filter(function(line, i, lines) {
+                return line && lines.indexOf(line) === i
+              }).join("\n")
+          }
+          Flow {
+            width: parent.width
+            spacing: Style.space(6)
+            Button {
+              id: copyButton
+              text: eventMenu.copied ? "Copied" : "Copy details"
+              focusable: true
+              bordered: true
+              onClicked: { copyBuffer.selectAll(); copyBuffer.copy(); copyBuffer.deselect(); eventMenu.copied = true }
+            }
+            Button {
+              visible: !!eventMenu.meeting.url
+              text: "Join " + Model.meetingProviderLabel(eventMenu.meeting.provider)
+              focusable: true
+              selected: true
+              onClicked: root.joinEvent(eventMenu.entry)
+            }
+            Button { text: agenda.visible ? "Back" : "Close"; focusable: true; onClicked: root.closeEventMenu() }
+          }
+          Flow {
+            width: parent.width
+            visible: eventMenu.editable
+            enabled: !root.writeBusy
+            spacing: Style.space(6)
+            Button {
+              visible: eventMenu.instance
+              text: eventMenu.series ? "Edit this event" : "Edit"
+              focusable: true
+              onClicked: eventMenu.edit("this")
+            }
+            Button {
+              visible: eventMenu.series
+              text: "Edit series"
+              focusable: true
+              onClicked: eventMenu.edit("all")
+            }
+            Button {
+              visible: eventMenu.instance
+              text: eventMenu.series ? "Delete this event" : "Delete event"
+              focusable: true
+              onClicked: root.requestEventRemoval(eventMenu.entry, "this")
+            }
+            Button {
+              visible: eventMenu.series
+              text: "Delete series"
+              focusable: true
+              onClicked: root.requestEventRemoval(eventMenu.entry, "all")
             }
           }
         }
@@ -1702,34 +2131,35 @@ Panel {
     }
   }
 
-  component EventMenuItem: Rectangle {
-    id: menuItem
-    property string text: ""
-    signal clicked()
-
-    width: Math.max(Style.space(160), menuLabel.implicitWidth + Style.space(20))
-    height: Style.space(28)
-    radius: Style.cornerRadius
-    color: menuMouse.containsMouse ? Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent) : "transparent"
-
-    Text {
-      id: menuLabel
-      anchors.verticalCenter: parent.verticalCenter
-      anchors.left: parent.left
-      anchors.leftMargin: Style.space(8)
-      text: menuItem.text
-      color: Commons.Color.foreground
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-      font.pixelSize: Style.font.bodySmall
+  component CalendarPopup: Popup {
+    id: popup
+    property point anchor: Qt.point(-1, -1)
+    width: Math.min(Style.space(410), keyCatcher.width - Style.space(12))
+    padding: Style.space(14)
+    modal: true
+    dim: false
+    focus: true
+    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    x: anchor.x < 0 ? (keyCatcher.width - width) / 2 : Math.max(0, Math.min(anchor.x, keyCatcher.width - width))
+    y: anchor.y < 0 ? (keyCatcher.height - height) / 2 : Math.max(0, Math.min(anchor.y, keyCatcher.height - height))
+    function showNear(item) {
+      anchor = item ? item.mapToItem(keyCatcher, 0, Math.min(item.height, Style.space(30))) : Qt.point(-1, -1)
+      open()
     }
-
-    MouseArea {
-      id: menuMouse
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onClicked: menuItem.clicked()
+    background: Rectangle {
+      color: root.surface
+      border.color: Commons.Color.accent
+      radius: Style.cornerRadius
     }
+  }
+
+  component PopupLabel: Text {
+    width: parent ? parent.width : 0
+    textFormat: Text.PlainText
+    color: Commons.Color.foreground
+    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+    font.pixelSize: Style.font.body
+    wrapMode: Text.Wrap
   }
 
   component WeekdayChip: Rectangle {
@@ -2284,6 +2714,7 @@ Panel {
         }
 
         Column {
+          id: setupForm
           visible: root.showingSetup
           width: parent.width
           spacing: Style.space(8)
@@ -2431,7 +2862,7 @@ Panel {
         Text {
           visible: settingsSection.statusText !== ""
           text: settingsSection.statusText
-          color: Commons.Color.muted
+          color: root.secondaryText
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Style.font.bodySmall
         }
@@ -2543,15 +2974,12 @@ Panel {
     Button {
       id: removeCalendarButton
       visible: settingsCalendarRow.hasAction
-      enabled: !calendarService || !calendarService.pendingRemoveId
+      enabled: !!calendarService && !root.writeBusy
       anchors.verticalCenter: parent.verticalCenter
       readonly property bool pending: !!calendarService && calendarService.pendingRemoveId === settingsCalendarRow.calendarId
-      text: settingsCalendarRow.removable ? (pending ? "Removing" : "Remove") : (pending ? "Hiding" : "Hide")
+      text: pending ? "Working…" : Model.calendarAction(settingsCalendarRow.calendar)
       bordered: true
-      onClicked: {
-        if (root.draftDefaultCalendarId === settingsCalendarRow.calendarId) root.draftDefaultCalendarId = ""
-        if (calendarService) calendarService.removeCalendar(settingsCalendarRow.calendarId)
-      }
+      onClicked: root.requestCalendarRemoval(settingsCalendarRow.calendar)
     }
   }
 
@@ -2732,11 +3160,60 @@ Panel {
     }
   }
 
+  component MonthOverflow: Rectangle {
+    id: overflow
+    required property var day
+    required property color dayFill
+    implicitWidth: Math.max(Style.space(24), extraLabel.implicitWidth + Style.space(8))
+    radius: Style.space(3)
+    color: Qt.tint(dayFill, Util.alpha(Commons.Color.accent, moreMouse.pressed ? 0.36 : moreMouse.containsMouse ? 0.26 : 0.14))
+
+    Text {
+      id: extraLabel
+      anchors.centerIn: parent
+      text: "+" + Commons.I18n.formatNumber(overflow.day.extra)
+      textFormat: Text.PlainText
+      color: root.ink(overflow.color)
+      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+      font.pixelSize: root.chipFontSize
+      font.bold: true
+    }
+    MouseArea {
+      id: moreMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.showAgenda(overflow.day.key, overflow, null, overflow.day.previews.length)
+    }
+    PanelToolTip {
+      visible: !agenda.visible && moreMouse.containsMouse
+      text: moreMouse.containsMouse ? Model.monthOverflowText(overflow.day, root.eventGroups, root.timeFormat) : ""
+      fontFamily: extraLabel.font.family
+    }
+  }
+
   component MonthView: Column {
     id: monthView
     spacing: Style.space(4)
     readonly property int weekNumberWidth: root.showWeekNumbers ? Style.space(32) : 0
     readonly property int weekNumberGap: root.showWeekNumbers ? Style.space(4) : 0
+    readonly property int dayHeight: Style.space(80)
+    readonly property int verticalInset: Style.space(2)
+    readonly property int rowGap: Style.space(1)
+    readonly property int headerHeight: Math.max(Style.space(16), Math.ceil(dateMetrics.height))
+    readonly property var preview: Model.monthPreviewLayout(dayHeight - 2 * verticalInset - headerHeight, Math.ceil(chipMetrics.height), rowGap)
+
+    FontMetrics {
+      id: dateMetrics
+      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+      font.pixelSize: Style.font.caption
+      font.bold: true
+    }
+    FontMetrics {
+      id: chipMetrics
+      font.family: dateMetrics.font.family
+      font.pixelSize: root.chipFontSize
+    }
 
     Row {
       spacing: Style.space(4)
@@ -2756,14 +3233,14 @@ Panel {
     }
 
     Repeater {
-      model: root.weeks
+      model: Model.monthGrid(root.viewYear, root.viewMonth, root.weekStart, root.todayKey, root.eventGroups, monthView.preview.rows)
       Row {
         required property var modelData
         spacing: Style.space(4)
         Text {
           visible: root.showWeekNumbers
           width: monthView.weekNumberWidth
-          height: Style.space(80)
+          height: monthView.dayHeight
           text: modelData.week
           color: Commons.Color.foreground
           verticalAlignment: Text.AlignVCenter
@@ -2777,11 +3254,23 @@ Panel {
             id: monthDay
             required property var modelData
             width: (monthView.width - monthView.weekNumberWidth - monthView.weekNumberGap - Style.space(24)) / 7
-            height: Style.space(80)
+            height: monthView.dayHeight
             radius: Style.cornerRadius
             color: modelData.key === root.selectedKey ? Util.alpha(Commons.Color.accent, 0.22) : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent, Commons.Color.urgent)
             border.color: modelData.key === root.selectedKey ? Commons.Color.accent : "transparent"
             border.width: modelData.key === root.selectedKey ? 1 : 0
+
+            // Give long titles a second line only after every preview has a row.
+            readonly property var wrappedRows: {
+              var events = modelData.previews
+              var spare = monthView.preview.rows - events.length
+              var available = dayContent.width - root.chipLeftInset - root.chipRightInset
+              var wrapped = []
+              for (var i = 0; i < events.length && wrapped.length < spare; i++) {
+                if (/\s/.test(events[i].title) && chipMetrics.advanceWidth(events[i].title) > available) wrapped.push(i)
+              }
+              return wrapped
+            }
 
             MouseArea {
               anchors.fill: parent
@@ -2794,37 +3283,49 @@ Panel {
                 root.selectedKey = monthDay.modelData.key
                 if (mouse.button === Qt.RightButton) root.startCreatingEvent()
               }
-              onDoubleClicked: {
-                root.selectedKey = monthDay.modelData.key
-                root.setView("day")
-              }
+              onDoubleClicked: root.openDay(monthDay.modelData.key)
             }
 
             Column {
+              id: dayContent
               anchors.fill: parent
-              anchors.margins: Style.space(4)
-              spacing: Style.space(2)
+              anchors.margins: Style.space(3)
+              anchors.topMargin: monthView.verticalInset
+              anchors.bottomMargin: monthView.verticalInset
+              spacing: monthView.rowGap
 
               Item {
                 width: parent.width
-                height: Style.space(18)
+                height: monthView.headerHeight
                 Rectangle {
                   visible: monthDay.modelData.today
-                  width: Style.space(18)
-                  height: Style.space(18)
+                  anchors.left: parent.left
+                  width: parent.height
+                  height: parent.height
                   radius: width / 2
                   color: Commons.Color.accent
                 }
                 Text {
+                  anchors.left: parent.left
                   anchors.verticalCenter: parent.verticalCenter
-                  x: monthDay.modelData.today ? 0 : 0
-                  width: monthDay.modelData.today ? Style.space(18) : implicitWidth
-                  horizontalAlignment: monthDay.modelData.today ? Text.AlignHCenter : Text.AlignLeft
-                  text: monthDay.modelData.day
-                  color: monthDay.modelData.today ? Commons.Color.popups.background : (monthDay.modelData.inMonth ? Commons.Color.foreground : Util.alpha(Commons.Color.foreground, 0.55))
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                  width: parent.height
+                  horizontalAlignment: Text.AlignHCenter
+                  text: Commons.I18n.formatNumber(monthDay.modelData.day)
+                  textFormat: Text.PlainText
+                  color: monthDay.modelData.today ? root.ink(Commons.Color.accent) : root.ink(Qt.tint(root.surface, monthDay.color))
+                  font.family: dateMetrics.font.family
                   font.pixelSize: Style.font.caption
                   font.bold: monthDay.modelData.today || monthDay.modelData.key === root.selectedKey
+                }
+
+                Loader {
+                  active: monthDay.modelData.extra > 0
+                  anchors.right: parent.right
+                  height: parent.height
+                  sourceComponent: MonthOverflow {
+                    day: monthDay.modelData
+                    dayFill: Qt.tint(root.surface, monthDay.color)
+                  }
                 }
               }
 
@@ -2832,8 +3333,10 @@ Panel {
                 model: monthDay.modelData.previews
                 EventCard {
                   required property var modelData
+                  required property int index
                   width: parent.width
-                  height: Style.space(14)
+                  wrapChip: monthDay.wrappedRows.indexOf(index) !== -1
+                  height: wrapChip ? 2 * monthView.preview.height + monthView.rowGap : monthView.preview.height
                   mode: "chip"
                   dimmed: !monthDay.modelData.inMonth
                   event: modelData
@@ -2842,15 +3345,6 @@ Panel {
                     root.handleEventClick(event, mouse, this)
                   }
                 }
-              }
-
-              Text {
-                visible: monthDay.modelData.extra > 0
-                width: parent.width
-                text: "+" + monthDay.modelData.extra + " more"
-                color: monthDay.modelData.inMonth ? Commons.Color.foreground : Util.alpha(Commons.Color.foreground, 0.55)
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.pixelSize: Math.max(9, Style.font.caption - 1)
               }
             }
           }
@@ -2898,6 +3392,66 @@ Panel {
     }
   }
 
+  component OutsideHours: Column {
+    id: outside
+    required property var grid
+    required property string period
+    property string expandedKey: ""
+    readonly property int expandedIndex: root.viewDays.findIndex(function(day) {
+      return Model.keyForDate(day) === outside.expandedKey
+    })
+    visible: grid.layouts.some(function(day) { return day[outside.period].length > 0 })
+    spacing: Style.space(4)
+    width: grid.width
+
+    function revealLaterEvents() {
+      if (!visible || !expandedKey || root.creatingEvent) return
+      var top = outside.mapToItem(contentWrap, 0, 0).y
+      calendarScroll.contentY = Math.max(0, Math.min(top, calendarScroll.contentHeight - calendarScroll.height))
+    }
+
+    Connections {
+      target: root
+      function onSelectedKeyChanged() { outside.expandedKey = "" }
+      function onViewModeChanged() { outside.expandedKey = "" }
+    }
+
+    Item {
+      width: parent.width
+      height: Style.space(22)
+      Repeater {
+        model: outside.grid.layouts
+        Button {
+          required property var modelData
+          required property int index
+          readonly property int count: modelData[outside.period].length
+          visible: count > 0
+          x: outside.grid.gridLeft + index * (width + outside.grid.columnGap)
+          width: outside.grid.columnWidth()
+          height: parent.height
+          horizontalPadding: Style.space(2)
+          verticalPadding: 0
+          fontSize: Style.font.caption
+          selected: outside.expandedIndex === index
+          text: count + (outside.period === "earlier" ? " earlier" : " later")
+          onClicked: {
+            var key = Model.keyForDate(root.viewDays[index])
+            root.selectedKey = key
+            outside.expandedKey = outside.expandedKey === key ? "" : key
+            if (outside.expandedKey && outside.period === "later")
+              Qt.callLater(outside.revealLaterEvents)
+          }
+        }
+      }
+    }
+
+    EventList {
+      width: parent.width
+      visible: events.length > 0
+      events: outside.grid.layouts[outside.expandedIndex]?.[outside.period] || []
+    }
+  }
+
   component TimeGridView: Column {
     id: timeGridView
     spacing: Style.space(6)
@@ -2908,6 +3462,9 @@ Panel {
     readonly property int gridLeft: Style.space(48)
     readonly property int gridRight: Style.space(8)
     readonly property int columnGap: Style.space(4)
+    readonly property var layouts: root.viewDays.map(function(day) {
+      return Model.timeGridDay(root.eventGroups, Model.keyForDate(day), timeGridView.hourStart, timeGridView.hourEnd, Style.space(22) / timeGridView.hourHeight)
+    })
 
     function columnWidth() {
       return Math.max(1, (timeGridView.width - timeGridView.gridLeft - timeGridView.gridRight - Math.max(0, root.viewDays.length - 1) * timeGridView.columnGap) / Math.max(1, root.viewDays.length))
@@ -2953,11 +3510,13 @@ Panel {
           readonly property string key: Model.keyForDate(modelData)
           readonly property bool isToday: key === root.todayKey
           readonly property bool isSelected: key === root.selectedKey
+          readonly property color headerText: root.ink(isSelected ? Qt.tint(root.surface, selectionFill.color) : root.surface)
           x: timeGridView.gridLeft + index * (timeGridView.columnWidth() + timeGridView.columnGap)
           width: timeGridView.columnWidth()
           height: parent.height
 
           Rectangle {
+            id: selectionFill
             anchors.fill: parent
             radius: Style.cornerRadius
             visible: parent.isSelected
@@ -2972,7 +3531,7 @@ Panel {
             Text {
               anchors.horizontalCenter: parent.horizontalCenter
               text: Qt.formatDate(modelData, root.viewMode === "day" ? "dddd" : "ddd")
-              color: Commons.Color.foreground
+              color: headerText
               font.family: root.bar ? root.bar.fontFamily : Style.font.family
               font.pixelSize: Style.font.caption
             }
@@ -2989,7 +3548,7 @@ Panel {
               Text {
                 anchors.centerIn: parent
                 text: modelData.getDate()
-                color: isToday ? Commons.Color.popups.background : Commons.Color.foreground
+                color: isToday ? root.ink(Commons.Color.accent) : headerText
                 font.family: root.bar ? root.bar.fontFamily : Style.font.family
                 font.pixelSize: Style.font.bodySmall
                 font.bold: isToday || isSelected
@@ -3052,6 +3611,8 @@ Panel {
       }
     }
 
+    OutsideHours { grid: timeGridView; period: "earlier" }
+
     Item {
       width: parent.width
       height: timeGridView.hourCount * timeGridView.hourHeight
@@ -3064,7 +3625,7 @@ Panel {
           y: index * timeGridView.hourHeight - (index === timeGridView.hourCount ? implicitHeight - Style.space(2) : Style.space(6))
           width: timeGridView.gridLeft - timeGridView.columnGap
           text: Model.formatHourLabel(index + timeGridView.hourStart, root.timeFormat)
-          color: Commons.Color.muted
+          color: root.secondaryText
           horizontalAlignment: Text.AlignRight
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Style.font.caption
@@ -3099,7 +3660,7 @@ Panel {
         x: Math.max(0, timeGridView.gridLeft - timeGridView.columnGap - implicitWidth)
         y: timeGridView.yForHour(timeGridView.nowHour) - implicitHeight / 2
         text: Model.formatClockTime(root.now.getHours(), root.now.getMinutes(), root.timeFormat)
-        color: Commons.Color.urgent
+        color: Model.contrastingForeground(root.surface, Commons.Color.urgent, Commons.Color.foreground)
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Math.max(9, Style.font.caption - 1)
         wrapMode: Text.NoWrap
@@ -3112,8 +3673,6 @@ Panel {
           required property date modelData
           required property int index
           property string key: Model.keyForDate(modelData)
-          property var dayEvents: Model.eventsForDay(root.eventGroups, key)
-          property var timedEvents: Model.layoutTimedEvents(dayEvents, key, timeGridView.hourStart, timeGridView.hourEnd)
           x: timeGridView.gridLeft + index * (timeGridView.columnWidth() + timeGridView.columnGap)
           y: 0
           width: timeGridView.columnWidth()
@@ -3167,7 +3726,7 @@ Panel {
           }
 
           Repeater {
-            model: dayColumn.timedEvents
+            model: timeGridView.layouts[dayColumn.index]?.segments || []
             EventCard {
               z: 4
               required property var modelData
@@ -3176,37 +3735,46 @@ Panel {
               x: Style.space(3) + modelData.lane * (laneWidth + laneGap)
               y: timeGridView.yForHour(modelData.startHour)
               width: laneWidth
-              height: Math.max(Style.space(22), (modelData.endHour - modelData.startHour) * timeGridView.hourHeight)
+              height: Math.max(1, (modelData.displayEnd - modelData.startHour) * timeGridView.hourHeight)
               mode: "block"
               event: modelData.event
-              onClicked: function(mouse) { root.handleEventClick(event, mouse, this) }
+              group: modelData.group || null
+              onClicked: function(mouse) {
+                if (group) root.showAgenda(dayColumn.key, this, group, 0)
+                else root.handleEventClick(event, mouse, this)
+              }
             }
           }
         }
       }
     }
 
+    OutsideHours { grid: timeGridView; period: "later" }
   }
 
   component EventCard: Rectangle {
     id: card
     property var event: ({})
     property string mode: "row"
+    property bool wrapChip: false
     property bool dimmed: false
     signal clicked(var mouse)
 
     readonly property color accentColor: root.eventColor(card.event)
     readonly property bool saving: !!(event && event.status === "saving")
-    readonly property bool showTime: mode === "block" ? height >= Style.space(36) : mode === "row"
-    readonly property bool wrapTitle: mode === "block" && height >= Style.space(48)
-    readonly property real fillStrength: 0.72
-    readonly property color labelColor: Model.contrastingForeground(card.accentColor, card.fillStrength, Commons.Color.foreground, Commons.Color.popups.background)
+    property var group: null
+    readonly property bool showTime: !group && mode === "block" && height >= Style.space(36)
+    readonly property bool wrapTitle: !group && mode === "block" && height >= Style.space(54)
+    readonly property bool showJoin: !group && mode !== "chip" && !!event?.meetingUrl && width >= Style.space(124) && height >= Style.space(22)
+    readonly property int trailing: showJoin ? joinAction.implicitWidth + Style.space(14) : Style.space(4)
+    readonly property real fillStrength: (cardMouse.containsMouse ? 0.82 : 0.72) * (dimmed ? 0.65 : 1) * (saving ? 0.72 : 1)
+    readonly property color labelColor: root.ink(color)
 
+    clip: true
     radius: mode === "chip" ? Style.space(3) : Style.cornerRadius
-    opacity: (card.dimmed ? 0.65 : 1) * (card.saving ? 0.72 : 1)
     border.width: card.saving ? 1 : 0
     border.color: Commons.Color.accent
-    color: Util.alpha(card.accentColor, cardMouse.containsMouse ? Math.min(1, card.fillStrength + 0.1) : card.fillStrength)
+    color: Qt.tint(root.surface, Util.alpha(card.accentColor, card.fillStrength))
 
     Rectangle {
       width: Style.space(3)
@@ -3219,17 +3787,17 @@ Panel {
       visible: card.mode === "block"
       anchors.fill: parent
       anchors.leftMargin: Style.space(8)
-      anchors.rightMargin: Style.space(4)
-      anchors.topMargin: Style.space(4)
+      anchors.rightMargin: card.trailing
+      anchors.topMargin: card.height < Style.space(22) ? 0 : Style.space(4)
       anchors.bottomMargin: Style.space(4)
       spacing: Style.space(1)
       Text {
         width: parent.width
-        text: (card.event && card.event.title) || ""
+        text: card.group ? card.group.length + " events ›" : (card.event?.title || "")
         textFormat: Text.PlainText
         color: card.labelColor
-        wrapMode: card.wrapTitle ? Text.Wrap : Text.NoWrap
-        maximumLineCount: card.wrapTitle ? 3 : 1
+        wrapMode: card.wrapTitle ? Text.WordWrap : Text.NoWrap
+        maximumLineCount: card.wrapTitle ? 2 : 1
         elide: Text.ElideRight
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.caption
@@ -3241,56 +3809,58 @@ Panel {
         text: root.eventTimeRange(card.event)
         textFormat: Text.PlainText
         color: card.labelColor
-        opacity: 0.85
         elide: Text.ElideRight
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.caption
       }
     }
 
-      Text {
-        visible: card.mode !== "chip" && !!(card.event && card.event.meetingUrl)
-        z: 8
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: Style.space(4)
-        text: "Join"
-        color: card.labelColor
-        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-        font.pixelSize: Style.font.caption
-        font.bold: true
-        font.underline: true
-        MouseArea {
-          anchors.fill: parent
-          anchors.margins: -Style.space(4)
-          cursorShape: Qt.PointingHandCursor
-          onClicked: function(mouse) {
-            mouse.accepted = true
-            root.joinEvent(card.event)
-          }
+    Text {
+      id: joinAction
+      visible: card.showJoin
+      z: 8
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.margins: Style.space(4)
+      text: "Join"
+      color: card.labelColor
+      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+      font.pixelSize: Style.font.caption
+      font.bold: true
+      font.underline: true
+      MouseArea {
+        anchors.fill: parent
+        anchors.margins: -Style.space(4)
+        cursorShape: Qt.PointingHandCursor
+        onClicked: function(mouse) {
+          mouse.accepted = true
+          root.joinEvent(card.event)
         }
       }
+    }
 
-      Text {
-        visible: card.mode === "chip"
+    Text {
+      visible: card.mode === "chip"
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
-      anchors.leftMargin: Style.space(6)
-      anchors.rightMargin: Style.space(3)
+      anchors.leftMargin: root.chipLeftInset
+      anchors.rightMargin: root.chipRightInset
       text: (card.event && card.event.title) || ""
       textFormat: Text.PlainText
       color: card.labelColor
+      wrapMode: card.wrapChip ? Text.WordWrap : Text.NoWrap
+      maximumLineCount: card.wrapChip ? 2 : 1
       elide: Text.ElideRight
       font.family: root.bar ? root.bar.fontFamily : Style.font.family
-      font.pixelSize: Math.max(9, Style.font.caption - 1)
+      font.pixelSize: root.chipFontSize
     }
 
     Row {
       visible: card.mode === "row"
       anchors.fill: parent
       anchors.leftMargin: Style.space(8)
-      anchors.rightMargin: Style.space(4)
+      anchors.rightMargin: card.trailing
       spacing: Style.space(6)
       Text {
         width: Style.space(56)
@@ -3325,8 +3895,8 @@ Panel {
     }
 
     PanelToolTip {
-      visible: cardMouse.containsMouse && !card.saving
-      text: root.eventTooltip(card.event)
+      visible: cardMouse.containsMouse && !card.saving && !agenda.visible && !eventMenu.visible
+      text: card.group ? "Open agenda" : root.eventTooltip(card.event)
       fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
     }
   }
@@ -3353,7 +3923,7 @@ Panel {
       visible: events.length === 0 && (!calendarService || calendarService.status !== "loading")
       width: parent.width
       text: emptyText
-      color: Commons.Color.muted
+      color: root.secondaryText
       horizontalAlignment: Text.AlignHCenter
       font.family: root.bar ? root.bar.fontFamily : Style.font.family
     }
@@ -3362,7 +3932,7 @@ Panel {
       visible: calendarService && calendarService.status === "loading"
       width: parent.width
       text: "Loading events..."
-      color: Commons.Color.muted
+      color: root.secondaryText
       horizontalAlignment: Text.AlignHCenter
       font.family: root.bar ? root.bar.fontFamily : Style.font.family
     }
