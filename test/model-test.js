@@ -77,13 +77,38 @@ assert.equal(model.eventIsPast({ start: '2026-08-21T14:00:00Z', end: '2026-08-21
 assert.equal(model.eventIsPast({ start: '2026-08-21', end: '2026-08-22', allDay: true }, new Date(2026, 7, 21, 15, 0)), false)
 assert.equal(model.eventIsPast({ start: '2026-08-20', allDay: true }, new Date(2026, 7, 21, 15, 0)), true)
 
-const overflow = model.monthGrid(2026, 7, 1, '2026-08-20', model.eventsByDay([
-  { id: 'a', title: 'A', start: localIso('2026-08-20', '09:00'), end: localIso('2026-08-20', '10:00') },
-  { id: 'b', title: 'B', start: localIso('2026-08-20', '10:00'), end: localIso('2026-08-20', '11:00') },
-  { id: 'c', title: 'C', start: localIso('2026-08-20', '11:00'), end: localIso('2026-08-20', '12:00') }
-])).flatMap(week => week.days).find(day => day.key === '2026-08-20')
-assert.equal(overflow.previews.length, 2)
-assert.equal(overflow.extra, 1)
+assert.deepEqual(model.monthPreviewLayout(60, 12, 1), { rows: 4, height: 14 })
+assert.deepEqual(model.monthPreviewLayout(60, 14, 1), { rows: 4, height: 14 })
+assert.deepEqual(model.monthPreviewLayout(59, 14, 1), { rows: 3, height: 18 })
+assert.deepEqual(model.monthPreviewLayout(60, 16, 1), { rows: 3, height: 19 })
+assert.deepEqual(model.monthPreviewLayout(10, 12, 1), { rows: 0, height: 0 })
+
+const busyKey = '2026-08-20'
+const busyEvents = model.eventsByDay([
+  ...Array.from({ length: 9 }, (_, i) => ({
+    id: String(i), title: 'Meeting ' + i,
+    start: localIso(busyKey, (10 + i) + ':00'), end: localIso(busyKey, (11 + i) + ':00')
+  })),
+  { id: 'all', title: 'Work', start: busyKey, end: '2026-08-21', allDay: true }
+])
+function busyDay(count, limit) {
+  const entries = { [busyKey]: busyEvents[busyKey].slice(0, count) }
+  return model.monthGrid(2026, 7, 1, busyKey, entries, limit).flatMap(week => week.days).find(day => day.key === busyKey)
+}
+for (const count of [0, 1, 2, 3, 4, 5, 10]) {
+  const day = busyDay(count)
+  assert.equal(day.eventCount, count)
+  assert.deepEqual(day.previews.map(event => event.id), ['all', '0', '1', '2'].slice(0, count))
+  assert.equal(day.extra, Math.max(0, count - 4))
+}
+const compactDay = busyDay(10, 3)
+assert.equal(compactDay.previews.length, 3)
+assert.equal(compactDay.extra, 7)
+assert.equal(busyDay(10, 0).extra, 10)
+assert.equal(model.monthOverflowText(busyDay(10), busyEvents, '12h'), '1 PM  Meeting 3\n2 PM  Meeting 4\n3 PM  Meeting 5\n4 PM  Meeting 6\n5 PM  Meeting 7\n…')
+assert.equal(model.monthOverflowText(compactDay, busyEvents, '24h').split('\n')[0], '12:00  Meeting 2')
+const markup = { [busyKey]: [{ title: '<img src="https://evil.test/x">Lunch\nmeeting', allDay: true }] }
+assert.equal(model.monthOverflowText(busyDay(1, 0), markup, '24h'), 'All day  Lunch meeting')
 
 const response = model.parseHelperResponse(JSON.stringify({ ok: true, provider: 'mock', calendars: [], events }))
 assert.equal(response.ok, true)
@@ -126,8 +151,29 @@ assert.equal(model.parseHelperResponse('{"ok":true}').hiddenCalendarCount, 0)
 assert.equal(model.parseHelperResponse('not json').hiddenCalendarCount, 0)
 assert.equal(model.colorsMatch('#285FF4FF', '#285ff4'), true)
 assert.ok(model.colorLuminance('#f9e2af') > model.colorLuminance('#1e1e2e'))
-assert.equal(model.contrastingForeground('#fab387', 0.68, 'light', 'dark'), 'dark')
-assert.equal(model.contrastingForeground('#1e1e2e', 0.68, 'light', 'dark'), 'light')
+assert.equal(model.contrastRatio('#fff', '#000'), 21)
+assert.equal(model.contrastingForeground('#b3d58f', '#4c4f69', '#eff1f5'), '#4c4f69')
+for (const [fg, bg] of [['#c0caf5', '#1a1b26'], ['#4c4f69', '#eff1f5']]) {
+  for (const fill of ['#b3d58f', '#444866', '#1e1e2e', '#b65e87', '#888888', '#757575', bg]) {
+    assert(model.contrastRatio(fill, model.contrastingForeground(fill, fg, bg)) >= 4.5)
+  }
+}
+for (const value of [false, 'false', 'False']) assert.equal(model.sidebarEnabled(value), false)
+for (const value of [true, 'true', undefined]) assert.equal(model.sidebarEnabled(value), true)
+assert.equal(model.calendarAction({id:'system-calendar'}), 'Hide')
+assert.equal(model.calendarAction({id:'omarchy-calendar-local-test'}), 'Remove local calendar')
+assert.equal(model.calendarAction({id:'omarchy-calendar-1',provider:'webcal'}), 'Unsubscribe')
+assert.equal(model.calendarAction({id:'omarchy-calendar-2',provider:'caldav'}), 'Disconnect')
+assert(model.readOnlyCalendar({id:'external',provider:'webcal'}))
+assert(model.readOnlyCalendar({id:'omarchy-calendar-webcal-1'}))
+assert(model.readOnlyCalendar(null))
+assert(!model.readOnlyCalendar({id:'work'}))
+const master = model.normalizedEvent({uid:'example', calendarId:'work', recurring:true, start:localIso('2026-08-20','10:00')})
+assert.equal(model.eventsByDay([master])['2026-08-20'][0].recurring, true)
+assert.equal(model.eventScope(master, 'this'), '')
+assert.equal(model.eventScope(master, 'all'), 'all')
+assert.equal(model.eventScope({...master, recurring:false}, 'this'), 'single')
+assert.equal(model.eventScope({...master, rid:'20260820T100000Z'}, 'this'), 'this')
 assert.equal(model.calendarDisplayName({ id: 'a', name: 'Personal' }, { a: 'Home' }), 'Home')
 assert.equal(model.calendarDisplayColor({ id: 'a', color: '#fff' }, { a: '#8aadf4' }, 0), '#8aadf4')
 const august20 = model.dayRange('2026-08-20')
@@ -154,6 +200,16 @@ assert.equal(model.dateTimeIso('2026-08-20', '13pm'), '')
 assert.deepEqual(model.daysForView('2026-08-20', 'work-week', 1).map(model.keyForDate), ['2026-08-17', '2026-08-18', '2026-08-19', '2026-08-20', '2026-08-21'])
 assert.deepEqual(model.daysForView('2026-08-20', 'week', 1).map(model.keyForDate), ['2026-08-17', '2026-08-18', '2026-08-19', '2026-08-20', '2026-08-21', '2026-08-22', '2026-08-23'])
 assert.equal(model.daysForView('2026-08-20', 'day', 1).map(model.keyForDate)[0], '2026-08-20')
+for (const [key, firstDay, expected] of [
+  ['2026-12-19', 0, '2026-12-18'], ['2026-12-19', 1, '2026-12-18'],
+  ['2026-12-20', 0, '2026-12-21'], ['2026-12-20', 1, '2026-12-18'],
+  ['2026-12-23', 0, '2026-12-23'], ['2026-12-23', 1, '2026-12-23'],
+  ['2027-01-31', 0, '2027-02-01'], ['2023-01-01', 1, '2022-12-30']
+]) {
+  const selected = model.workWeekSelection(key, firstDay)
+  assert.equal(selected, expected)
+  assert.deepEqual(model.viewRange(selected, 'work-week', firstDay), model.viewRange(key, 'work-week', firstDay))
+}
 assert.equal(model.viewTitle('2026-08-20', 'day', 1), 'Thursday, August 20')
 assert.equal(model.viewTitle('2026-08-20', 'week', 1), 'August 17-23, 2026')
 assert.equal(model.eventHour({ start: model.dateTimeIso('2026-08-20', '09:30') }), 9.5)
@@ -164,6 +220,31 @@ const overnightEnd = model.endDateTimeIso('2026-08-21', '22:00', '02:00')
 assert.ok(Date.parse(overnightEnd) > Date.parse(overnightStart))
 assert.equal(model.localDateKeyFromIso(overnightEnd), '2026-08-22')
 assert.equal(model.endDateTimeIso('2026-08-21', '22:00', '22:00'), '')
+const nextYear = model.eventTiming('2026-12-31', '23:30', '01:00')
+assert.equal(nextYear.endKey, '2027-01-01')
+assert.equal(model.durationLabel(nextYear.minutes), '1h 30m')
+assert.equal(model.eventTiming('2026-08-31', '23:30', '24:00').minutes, 30)
+assert.equal(model.eventTiming('2026-08-31', '11:30 PM', '1 AM').endKey, '2026-09-01')
+assert.equal(model.eventTiming('2026-08-31', '22:00', '22:00'), null)
+assert.equal(model.clockInput('24:00', '12h'), '12:00 AM')
+assert.equal(model.clockInput('24:00', '24h'), '00:00')
+assert.equal(model.clockInput('12:00', '12h'), '12:00 PM')
+assert.equal(model.clockInput('9:07 pm', '24h'), '21:07')
+assert.equal(model.eventTiming('2026-08-31', '9 PM', '21:00'), null)
+assert.equal(model.eventTiming('2026-12-31', '23:30', '00:00', '2027-01-02').minutes, 1470)
+assert.equal(model.eventTiming('2026-12-31', '23:30', '00:00', '2026-12-30'), null)
+assert.equal(model.offsetDateKey('2027-01-01', -1), '2026-12-31')
+assert.equal(model.daysBetween('2026-03-07', '2026-03-09'), 2)
+assert.equal(model.daysBetween('2026-10-31', '2026-11-02'), 2)
+if (['America/Chicago', 'America/New_York'].includes(process.env.TZ)) {
+  assert.equal(model.eventTiming('2026-03-08', '01:30', '02:30'), null)
+  assert.equal(model.eventTiming('2026-03-08', '01:30', '03:30').minutes, 60)
+  assert.equal(model.eventTiming('2026-11-01', '00:30', '02:30').minutes, 180)
+}
+if (['America/Chicago', 'America/New_York'].includes(process.env.TZ)) {
+  assert.equal(model.eventTiming('2026-03-07', '23:30', '03:30').minutes, 180)
+  assert.equal(model.eventTiming('2026-10-31', '23:30', '03:30').minutes, 300)
+}
 assert.equal(model.localDateKeyFromIso(model.endDateTimeIso('2026-08-21', '22:00', '23:00')), '2026-08-21')
 const overnight = { id: 'night', title: 'Late', start: overnightStart, end: overnightEnd, allDay: false }
 assert.deepEqual(model.eventDayKeys(overnight), ['2026-08-21', '2026-08-22'])
@@ -181,6 +262,22 @@ assert.equal(nightLayoutFri[0].endHour, 24)
 assert.equal(nightLayoutSat.length, 1)
 assert.equal(nightLayoutSat[0].startHour, 0)
 assert.equal(nightLayoutSat[0].endHour, 2)
+assert.equal(model.layoutTimedEvents([overnight], '2026-08-22', 8, 18).length, 0)
+const limitedDay = '2026-08-20'
+const limitedEvents = [
+  ['early', '06:00', '06:30'], ['ends at opening', '07:00', '08:00'],
+  ['morning', '07:45', '08:15'], ['afternoon', '17:45', '18:30'],
+  ['starts at closing', '18:00', '19:00'], ['late', '21:00', '22:00']
+].map(([id, start, end]) => ({ id, start: localIso(limitedDay, start), end: localIso(limitedDay, end) }))
+limitedEvents.push({ id: 'all day', start: limitedDay, allDay: true })
+const limited = model.timeGridDay(model.eventsByDay(limitedEvents), limitedDay, 8, 18)
+assert.deepEqual(limited.earlier.map(e => e.id), ['early', 'ends at opening'])
+assert.deepEqual(limited.later.map(e => e.id), ['starts at closing', 'late'])
+assert.deepEqual(limited.segments.map(s => [s.event.id, s.startHour, s.endHour, s.lanes]), [
+  ['morning', 8, 8.25, 1], ['afternoon', 17.75, 18, 1]
+])
+assert.equal(limited.segments[0].event.start, localIso(limitedDay, '07:45'))
+assert.equal(model.layoutTimedEvents(limitedEvents, limitedDay, 0, 24).length, 6)
 assert.equal(model.eventListTime(overnight, '2026-08-22', '12h'), '12 AM')
 const midnightEnd = { id: 'mid', title: 'Till midnight', start: model.dateTimeIso('2026-08-21', '22:00'), end: model.dateTimeIso('2026-08-22', '00:00'), allDay: false }
 assert.deepEqual(model.eventDayKeys(midnightEnd), ['2026-08-21'])
@@ -196,6 +293,15 @@ assert.equal(layout[0].lanes, 2)
 assert.equal(layout[1].lanes, 2)
 assert.equal(layout[2].lanes, 1)
 assert.notEqual(layout[0].lane, layout[1].lane)
+const shortCalls = [['09:00','09:15'], ['09:15','09:30'], ['09:30','09:45'], ['09:05','09:40'], ['10:00','11:00']]
+  .map(([start,end], i) => ({id:String(i), start:localIso(limitedDay,start), end:localIso(limitedDay,end)}))
+const compact = model.timeGridDay(shortCalls, limitedDay, 8, 18, 22 / 42).segments
+assert.equal(compact.length, 3)
+assert.deepEqual(compact[0].group.map(item => item.id), ['0','1','2'])
+assert.equal(compact[0].endHour, 9.75)
+assert.equal(compact[1].lane, 1)
+assert.equal(compact[2].lanes, 1)
+assert.equal(model.timeGridDay(shortCalls, limitedDay, 8, 18, 0.2).segments.length, 5)
 
 const weekly = model.defaultRecurrence('2026-08-20')
 weekly.freq = 'weekly'
@@ -228,6 +334,27 @@ assert.equal(model.summarizeRecurrence(weekday), 'Every weekday')
 assert.equal(model.serializeRecurrence(model.defaultRecurrence('2026-08-20')), '')
 assert.equal(model.nextOccurrenceDate('2026-08-21', weekly), '2026-08-25')
 assert.equal(model.nextOccurrenceDate('2026-08-25', weekly), '2026-08-25')
+function preview(key, rule) {
+  return model.recurrencePreview(key, model.parseRRule(rule, key))
+}
+assert.deepEqual(preview('2026-12-16', 'FREQ=WEEKLY;BYDAY=FR;UNTIL=20261217'),
+  {first: '2026-12-18', dates: []})
+assert.deepEqual(preview('2026-12-16', 'FREQ=WEEKLY;BYDAY=FR;UNTIL=20261218').dates, ['2026-12-18'])
+assert.deepEqual(preview('2026-12-16', 'FREQ=WEEKLY;INTERVAL=2;BYDAY=WE,FR').dates,
+  ['2026-12-16', '2026-12-18', '2026-12-30'])
+assert.deepEqual(preview('2026-12-20', 'FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO').dates,
+  ['2026-12-20', '2026-12-28', '2027-01-03'])
+assert.deepEqual(preview('2026-12-19', 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;COUNT=1').dates, ['2026-12-21'])
+assert.deepEqual(preview('2026-12-16', 'FREQ=MONTHLY;BYMONTHDAY=31').dates,
+  ['2026-12-31', '2027-01-31', '2027-03-31'])
+assert.deepEqual(preview('2026-12-16', 'FREQ=MONTHLY;BYDAY=FR;BYSETPOS=-1').dates,
+  ['2026-12-25', '2027-01-29', '2027-02-26'])
+assert.deepEqual(preview('2026-12-16', 'FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29').dates,
+  ['2028-02-29', '2032-02-29', '2036-02-29'])
+assert.equal(preview('2026-12-16', 'FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30').first, '')
+assert.deepEqual(model.expandRecurringEvent({start: '2026-12-16', end: '2026-12-19', allDay: true},
+  'FREQ=WEEKLY;COUNT=2', localIso('2026-12-15', '08:00'), localIso('2026-12-31', '09:00')).map(e => e.end),
+  ['2026-12-19', '2026-12-26'])
 
 const gymWeek = model.viewRange('2026-08-25', 'week', 1)
 const expanded = model.expandRecurringEvent({
@@ -252,6 +379,12 @@ assert.equal(model.meetingFromText('https://meet.google.com/abc-defg-hij').provi
 assert.equal(model.meetingFromText('meet.google.com/moy-mhcz-ogi').url, 'https://meet.google.com/moy-mhcz-ogi')
 assert.equal(model.meetingFromText('zoom.us/j/123456789').provider, 'zoom')
 assert.equal(model.eventMeeting({ location: 'https://teams.microsoft.com/l/meetup-join/x' }).provider, 'teams')
+const meetUrl = 'https://meet.google.com/abc-defg-hij'
+assert.equal(model.eventRoom({location: 'Studio · ' + meetUrl}), 'Studio')
+assert.equal(model.eventRoom({location: meetUrl}), '')
+assert.equal(model.eventRoom({location: 'Studio · https://example.com · ' + meetUrl}), 'Studio · https://example.com')
+assert.equal(model.eventRoom({location: 'See ' + meetUrl + ' for details'}), 'See ' + meetUrl + ' for details')
+assert.equal(model.eventRoom({location: 'Studio', description: meetUrl}), 'Studio')
 assert.equal(model.meetingProviderLabel('zoom'), 'Zoom')
 assert.equal(model.normalizedReminderMinutes(10), 10)
 assert.equal(model.normalizedReminderMinutes('off'), 10)

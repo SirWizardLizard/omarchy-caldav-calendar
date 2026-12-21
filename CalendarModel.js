@@ -66,6 +66,16 @@ function eventMeeting(event) {
   return meetingFromText([raw.location, raw.description, raw.conference].filter(Boolean).join('\n'))
 }
 
+// Only undo the precise location format written by apply_meeting.
+function eventRoom(event) {
+  var location = String(event && event.location || '')
+  var url = eventMeeting(event).url
+  if (!url) return location
+  if (location === url) return ''
+  var suffix = ' · ' + url
+  return location.endsWith(suffix) ? location.slice(0, -suffix.length) : location
+}
+
 function meetingProviderLabel(provider) {
   if (provider === 'zoom') return 'Zoom'
   if (provider === 'meet') return 'Google Meet'
@@ -149,6 +159,7 @@ function normalizedEvent(raw) {
     id: String(event.id || event.uid || ''),
     uid: String(event.uid || ''),
     rid: String(event.rid || ''),
+    recurring: event.recurring === true || !!event.rid,
     calendarId: String(event.calendarId || event.calendar_uid || ''),
     calendarName: plainDisplay(event.calendarName || event.calendar || 'Calendar', 120),
     calendarColor: String(event.calendarColor || event.color || ''),
@@ -263,6 +274,18 @@ function daysForView(selectedKey, viewMode, weekStart) {
   return days
 }
 
+function workWeekSelection(key, weekStart) {
+  var selected = dateFromKey(key)
+  if (selected.getDay() !== 0 && selected.getDay() !== 6) return key
+  // The visible Friday and Monday depend on which day starts the week.
+  var days = daysForView(key, 'work-week', weekStart)
+  var closest = days[0]
+  for (var i = 1; i < days.length; i++) {
+    if (Math.abs(days[i] - selected) < Math.abs(closest - selected)) closest = days[i]
+  }
+  return keyForDate(closest)
+}
+
 function viewRange(selectedKey, viewMode, weekStart) {
   var days = daysForView(selectedKey, viewMode, weekStart)
   var first = days[0]
@@ -307,19 +330,39 @@ function allDayEventsForDay(events, key) {
 }
 
 function nextDateKey(dayKey) {
+  return offsetDateKey(dayKey, 1)
+}
+
+function offsetDateKey(dayKey, days) {
   var date = dateFromKey(dayKey, null)
   if (!date) return ''
-  date.setDate(date.getDate() + 1)
+  date.setDate(date.getDate() + days)
   return keyForDate(date)
 }
 
+function daysBetween(from, to) {
+  return Math.round((dateFromKey(to) - dateFromKey(from)) / 86400000)
+}
+
 function layoutTimedEvents(events, dayKey, hourStart, hourEnd) {
-  var segments = eventsForDay(events, dayKey).filter(function(event) { return event.allDay !== true }).map(function(event) {
-    var start = Math.max(hourStart, eventHour(event, dayKey))
-    var end = Math.min(hourEnd, eventEndHour(event, dayKey))
-    if (end <= start) end = Math.min(hourEnd, start + 0.5)
-    return { event: event, startHour: start, endHour: end, lane: 0, lanes: 1 }
-  }).filter(function(segment) { return segment.endHour > hourStart && segment.startHour < hourEnd })
+  return timeGridDay(events, dayKey, hourStart, hourEnd).segments
+}
+
+function timeGridDay(events, dayKey, hourStart, hourEnd, minimumHours) {
+  var segments = []
+  var earlier = []
+  var later = []
+  eventsForDay(events, dayKey).forEach(function(event) {
+    if (event.allDay) return
+    var start = eventHour(event, dayKey)
+    var end = eventEndHour(event, dayKey)
+    if (end <= hourStart) earlier.push(event)
+    else if (start >= hourEnd) later.push(event)
+    else segments.push({
+      event: event, startHour: Math.max(hourStart, start), endHour: Math.min(hourEnd, end),
+      clipped: start < hourStart || end > hourEnd, lane: 0, lanes: 1
+    })
+  })
 
   segments.sort(function(a, b) {
     if (a.startHour !== b.startHour) return a.startHour - b.startHour
@@ -327,30 +370,42 @@ function layoutTimedEvents(events, dayKey, hourStart, hourEnd) {
     return String(a.event.title || '').localeCompare(String(b.event.title || ''))
   })
 
-  var cluster = []
+  // Allocate lanes by actual overlap. Within each lane combine adjacent starts
+  // that cannot both fit a readable label without covering the next card.
+  var cards = []
+  var lanes = []
+  var first = 0
   var clusterEnd = -1
   function finishCluster() {
-    if (cluster.length === 0) return
-    var laneEnds = []
-    cluster.forEach(function(segment) {
-      var lane = 0
-      while (lane < laneEnds.length && laneEnds[lane] > segment.startHour) lane += 1
-      segment.lane = lane
-      laneEnds[lane] = segment.endHour
-    })
-    var laneCount = Math.max(1, laneEnds.length)
-    cluster.forEach(function(segment) { segment.lanes = laneCount })
-    cluster = []
-    clusterEnd = -1
+    for (var i = first; i < cards.length; i++) cards[i].lanes = lanes.length
+    first = cards.length
+    lanes = []
   }
-
   segments.forEach(function(segment) {
-    if (cluster.length > 0 && segment.startHour >= clusterEnd) finishCluster()
-    cluster.push(segment)
-    clusterEnd = Math.max(clusterEnd, segment.endHour)
+    var lane = 0
+    while (lane < lanes.length && lanes[lane].endHour > segment.startHour) lane++
+    var prior = lanes[lane]
+    var continuation = prior && prior.group && segment.startHour === prior.endHour &&
+        segment.endHour - segment.startHour < minimumHours
+    if (prior && (segment.startHour < prior.displayEnd || continuation)) {
+      if (!prior.group) prior.group = [prior.event]
+      prior.group.push(segment.event)
+      prior.endHour = segment.endHour
+      prior.displayEnd = Math.min(hourEnd, Math.max(prior.endHour, prior.startHour + minimumHours))
+    } else {
+      if (segment.startHour >= clusterEnd) {
+        finishCluster()
+        lane = 0
+      }
+      segment.lane = lane
+      segment.displayEnd = Math.min(hourEnd, Math.max(segment.endHour, segment.startHour + (segment.clipped ? 0 : minimumHours || 0)))
+      cards.push(segment)
+      lanes[lane] = segment
+    }
+    clusterEnd = Math.max(clusterEnd, lanes[lane].displayEnd)
   })
   finishCluster()
-  return segments
+  return { segments: cards, earlier: earlier, later: later }
 }
 
 function eventCountForDay(events, key) {
@@ -415,14 +470,36 @@ function isoWeek(year, month, day) {
   return Math.ceil((((date - yearStart) / 86400000) + 1) / 7)
 }
 
-function monthGrid(year, month, weekStart, todayKey, groupedEvents) {
+var MONTH_PREVIEW_ROWS = 4
+
+function monthPreviewLayout(availableHeight, lineHeight, gap) {
+  // Each row has a gap above it, including the first row below the date.
+  var rows = Math.max(0, Math.min(MONTH_PREVIEW_ROWS, Math.floor(availableHeight / (lineHeight + gap))))
+  return { rows: rows, height: rows ? Math.floor(availableHeight / rows) - gap : 0 }
+}
+
+function monthOverflowText(day, groupedEvents, format) {
+  var events = eventsForDay(groupedEvents, day.key)
+  var first = day.previews.length
+  var lines = events.slice(first, first + 5).map(function(event) {
+    var title = plainDisplay(event.title).replace(/\s+/g, ' ').trim()
+    if (title.length > 48) title = title.slice(0, 47) + '…'
+    return eventListTime(event, day.key, format) + '  ' + title
+  })
+  if (day.extra > lines.length) lines.push('…')
+  return lines.join('\n')
+}
+
+function monthGrid(year, month, weekStart, todayKey, groupedEvents, previewLimit) {
   var cursor = startOfWeek(new Date(year, month, 1), weekStart)
+  var limit = previewLimit === undefined ? MONTH_PREVIEW_ROWS : previewLimit
   var weeks = []
   for (var row = 0; row < 6; row++) {
     var days = []
     for (var col = 0; col < 7; col++) {
       var key = keyForDate(cursor)
       var dayEvents = eventsForDay(groupedEvents || {}, key)
+      var previews = dayEvents.slice(0, limit)
       days.push({
         key: key,
         year: cursor.getFullYear(),
@@ -433,8 +510,8 @@ function monthGrid(year, month, weekStart, todayKey, groupedEvents) {
         weekend: cursor.getDay() === 0 || cursor.getDay() === 6,
         today: key === todayKey,
         eventCount: dayEvents.length,
-        previews: dayEvents.slice(0, 2),
-        extra: Math.max(0, dayEvents.length - 2)
+        previews: previews,
+        extra: dayEvents.length - previews.length
       })
       cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 1)
     }
@@ -640,17 +717,47 @@ function colorsMatch(a, b) {
 
 function colorLuminance(color) {
   var hex = normalizeColor(color).slice(1)
-  if (hex.length < 6) return 0
-  var r = parseInt(hex.slice(0, 2), 16) / 255
-  var g = parseInt(hex.slice(2, 4), 16) / 255
-  var b = parseInt(hex.slice(4, 6), 16) / 255
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+  function linear(offset) {
+    var c = parseInt(hex.slice(offset, offset + 2), 16) / 255
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+  }
+  return 0.2126 * linear(0) + 0.7152 * linear(2) + 0.0722 * linear(4)
 }
 
-function contrastingForeground(color, fillStrength, lightText, darkText) {
-  var strength = fillStrength === undefined ? 1 : fillStrength
-  var perceived = colorLuminance(color) * strength
-  return perceived > 0.32 ? (darkText || '#1e1e2e') : (lightText || '#cdd6f4')
+function contrastRatio(a, b) {
+  var x = colorLuminance(a)
+  var y = colorLuminance(b)
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
+}
+
+function contrastingForeground(fill, foreground, background) {
+  if (contrastRatio(fill, foreground) >= 4.5) return foreground
+  if (contrastRatio(fill, background) >= 4.5) return background
+  return contrastRatio(fill, '#000000') >= 4.5 ? '#000000' : '#ffffff'
+}
+
+function readOnlyCalendar(calendar) {
+  // A stale event can outlive its source in the panel.
+  return !calendar || !calendar.id || calendar.readonly === true || calendar.provider === 'webcal' ||
+    String(calendar.id).startsWith('omarchy-calendar-webcal-')
+}
+
+function sidebarEnabled(value) {
+  return value !== false && String(value).trim().toLowerCase() !== 'false'
+}
+
+function eventScope(event, scope) {
+  if (!event || !event.uid || !event.calendarId) return ''
+  if (!event.recurring && !event.rid) return 'single'
+  if (scope === 'all') return 'all'
+  return scope === 'this' && String(event.rid || '').trim() ? 'this' : ''
+}
+
+function calendarAction(calendar) {
+  if (!canRemoveCalendar(calendar)) return 'Hide'
+  if (calendar.provider === 'webcal' || calendar.id.startsWith('omarchy-calendar-webcal-')) return 'Unsubscribe'
+  if (calendar.provider === 'local' || calendar.id.startsWith('omarchy-calendar-local-')) return 'Remove local calendar'
+  return 'Disconnect'
 }
 
 function canRemoveCalendar(calendar) {
@@ -676,16 +783,42 @@ function dateTimeIso(dayKey, timeText) {
     hour = 0
   }
   date.setHours(hour, minute, 0, 0)
+  if (date.getHours() !== hour || date.getMinutes() !== minute) return ''
   return date.toISOString()
 }
 
 function endDateTimeIso(dayKey, startTime, endTime) {
-  var startIso = dateTimeIso(dayKey, startTime)
-  var sameDayEnd = dateTimeIso(dayKey, endTime)
-  if (!startIso || !sameDayEnd) return ''
-  if (Date.parse(sameDayEnd) > Date.parse(startIso)) return sameDayEnd
-  if (String(startTime) === String(endTime)) return ''
-  return dateTimeIso(nextDateKey(dayKey), endTime)
+  var start = parseTimeText(startTime)
+  var end = parseTimeText(endTime)
+  if (!start || !end || !dateTimeIso(dayKey, startTime)) return ''
+  var delta = (end.hour - start.hour) * 60 + end.minute - start.minute
+  if (!delta) return ''
+  return dateTimeIso(delta < 0 ? nextDateKey(dayKey) : dayKey, endTime)
+}
+
+function clockInput(value, format) {
+  var t = parseTimeText(value)
+  if (!t) return value
+  var hour = t.hour % 24
+  if (format === '24h') return pad2(hour) + ':' + pad2(t.minute)
+  return (hour % 12 || 12) + ':' + pad2(t.minute) + (hour < 12 ? ' AM' : ' PM')
+}
+
+function timingFromInstants(start, end) {
+  if (!(Date.parse(end) > Date.parse(start))) return null
+  return { start: start, end: end, endKey: localDateKeyFromIso(end),
+    minutes: Math.round((Date.parse(end) - Date.parse(start)) / 60000) }
+}
+
+function eventTiming(dayKey, startTime, endTime, endKey) {
+  var start = dateTimeIso(dayKey, startTime)
+  var end = endKey ? dateTimeIso(endKey, endTime) : endDateTimeIso(dayKey, startTime, endTime)
+  return timingFromInstants(start, end)
+}
+
+function durationLabel(minutes) {
+  var hours = Math.floor(minutes / 60)
+  return [hours ? hours + 'h' : '', minutes % 60 ? minutes % 60 + 'm' : ''].filter(Boolean).join(' ')
 }
 
 function eventListTime(event, dayKey, format) {
@@ -848,19 +981,54 @@ function yearlyOccurrenceOptions(dayKey) {
   return options
 }
 
-function nextOccurrenceDate(dayKey, rec) {
-  var date = dateFromKey(dayKey, new Date())
+// Find the series anchor first, then advance by recurrence periods. Jumping
+// months/years keeps a fifth weekday or a leap-day preview inexpensive.
+function recurrencePreview(dayKey, rec) {
   var rule = copyRecurrence(rec)
-  if (!rule.freq || rule.freq === 'never') return keyForDate(date)
-  if (rule.freq === 'weekly' || rule.freq === 'weekday' || rule.weekdaysOnly) {
-    var days = (rule.freq === 'weekday' || rule.weekdaysOnly) ? [false, true, true, true, true, true, false] : rule.weekdays
-    if (!days.some(Boolean)) return keyForDate(date)
-    for (var i = 0; i < 7; i++) {
-      if (days[date.getDay()]) return keyForDate(date)
-      date.setDate(date.getDate() + 1)
+  if (rule.freq === 'never') return { first: dayKey, dates: [] }
+  if (rule.weekdaysOnly) rule.weekdays = [false, true, true, true, true, true, false]
+  var cursor = dateFromKey(dayKey)
+  var dates = []
+  var limit = rule.end === 'count' ? Math.min(3, rule.count) : 3
+  var first = ''
+  var yearly = rule.freq === 'yearly'
+  var monthly = rule.freq === 'monthly'
+  if (monthly || yearly) cursor = new Date(cursor.getFullYear(), yearly ? rule.month - 1 : cursor.getMonth(), 1)
+  // A bounded search also handles impossible rules such as February 30.
+  for (var i = 0; i < 4800 && dates.length < limit; i++) {
+    var candidate = new Date(cursor.getTime())
+    if (monthly || yearly) {
+      if ((yearly ? rule.yearlyMode : rule.monthlyMode) === 'byday') {
+        if (rule.bysetpos === -1) {
+          candidate.setMonth(candidate.getMonth() + 1, 0)
+          candidate.setDate(candidate.getDate() - (candidate.getDay() - rule.weekday + 7) % 7)
+        } else {
+          candidate.setDate(1 + (rule.weekday - cursor.getDay() + 7) % 7 + 7 * (rule.bysetpos - 1))
+        }
+      } else candidate.setDate(rule.monthDay)
+      if (yearly && rule.yearlyMode !== 'byday' && rule.monthDay > daysInMonth(2000, rule.month - 1)) break
+    }
+    var key = keyForDate(candidate)
+    var valid = monthly || yearly ? cursor.getMonth() === candidate.getMonth()
+      : rule.freq === 'daily' || rule.weekdays[cursor.getDay()]
+    if (valid && key >= dayKey) {
+      if (!first) first = key
+      if (rule.end === 'until' && key > rule.until) break
+      dates.push(key)
+    }
+    var step = first ? rule.interval : 1
+    if (monthly || yearly) cursor.setMonth(cursor.getMonth() + (yearly ? 12 : 1) * step)
+    else if (rule.freq === 'daily') cursor.setDate(cursor.getDate() + step)
+    else {
+      // RFC 5545 defaults to Monday when WKST is absent.
+      cursor.setDate(cursor.getDate() + (cursor.getDay() === 0 ? 1 + 7 * (step - 1) : 1))
     }
   }
-  return keyForDate(date)
+  return { first: first, dates: dates }
+}
+
+function nextOccurrenceDate(dayKey, rec) {
+  return recurrencePreview(dayKey, rec).first
 }
 
 function matchesRecurrenceDate(rec, date, seriesStart) {
@@ -875,8 +1043,8 @@ function matchesRecurrenceDate(rec, date, seriesStart) {
   if (rule.freq === 'weekly' || rule.freq === 'weekday' || rule.weekdaysOnly) {
     var days = (rule.freq === 'weekday' || rule.weekdaysOnly) ? [false, true, true, true, true, true, false] : rule.weekdays
     if (!days[day.getDay()]) return false
-    var startWeek = startOfWeek(startDay, 0)
-    var thisWeek = startOfWeek(day, 0)
+    var startWeek = startOfWeek(startDay, 1)
+    var thisWeek = startOfWeek(day, 1)
     return Math.round((thisWeek - startWeek) / (7 * dayMs)) % rule.interval === 0
   }
   if (rule.freq === 'monthly') {
@@ -926,7 +1094,7 @@ function expandRecurringEvent(baseEvent, rrule, rangeStart, rangeEnd) {
         var event = {}
         Object.keys(baseEvent).forEach(function(key) { event[key] = baseEvent[key] })
         event.start = baseEvent.allDay ? keyForDate(occStart) : occStart.toISOString()
-        event.end = baseEvent.allDay ? nextDateKey(keyForDate(occStart)) : occEnd.toISOString()
+        event.end = baseEvent.allDay ? offsetDateKey(event.start, Math.max(1, Math.round(duration / 86400000))) : occEnd.toISOString()
         event.recurring = true
         event.rid = event.start
         event.id = String(baseEvent.id || baseEvent.uid || 'event') + ':' + keyForDate(occStart)
@@ -1057,6 +1225,12 @@ function summarizeRecurrence(rec, startKey) {
 }
 
 if (typeof module !== 'undefined') module.exports = {
+  eventRoom,
+  clockInput,
+  timingFromInstants,
+  daysBetween,
+  offsetDateKey,
+  recurrencePreview,
   calendarChoiceLabel,
   calendarDisplayColor,
   calendarDisplayName,
@@ -1065,6 +1239,11 @@ if (typeof module !== 'undefined') module.exports = {
   colorLuminance,
   colorsMatch,
   contrastingForeground,
+  contrastRatio,
+  readOnlyCalendar,
+  sidebarEnabled,
+  eventTiming,
+  durationLabel,
   clockFormatRing,
   clockFormats,
   copyMap,
@@ -1083,6 +1262,8 @@ if (typeof module !== 'undefined') module.exports = {
   eventHour,
   eventEndHour,
   eventMeeting,
+  eventScope,
+  calendarAction,
   eventCountForDay,
   eventDateKey,
   eventDayKeys,
@@ -1099,11 +1280,15 @@ if (typeof module !== 'undefined') module.exports = {
   keyForDate,
   localDateKeyFromIso,
   layoutTimedEvents,
+  timeGridDay,
+  workWeekSelection,
   monthDayOptions,
   meetingFromText,
   normalizeMeetingUrl,
   meetingProviderLabel,
   monthGrid,
+  monthOverflowText,
+  monthPreviewLayout,
   monthNameOptions,
   monthRange,
   monthlyOccurrenceOptions,

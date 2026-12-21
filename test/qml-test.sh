@@ -81,7 +81,7 @@ import re
 import sys
 
 source = open(sys.argv[1]).read()
-section = re.search(r'text: "Repeat"(.*?)text: "Meeting"', source, re.S)
+section = re.search(r'id: repeatSection(.*?)id: locationField', source, re.S)
 if section is None:
     raise SystemExit("not ok - recurrence controls are missing")
 controls = section.group(1)
@@ -113,11 +113,16 @@ commit = re.search(r"function commitCreatingEvent\(\) \{(.*?)\n  \}", panel, re.
 if commit is None:
     raise SystemExit("not ok - create event submit handler is missing")
 body = commit.group(1)
-closed = body.find("creatingEvent = false")
+closed = body.find("hideEditor()")
 deferred = body.find("Qt.callLater(function()")
 dispatched = body.find("service.createEvent(")
 if closed < 0 or deferred < 0 or dispatched < 0 or not closed < deferred < dispatched:
     raise SystemExit("not ok - create dialog must close before deferred event creation")
+if "savePending = true" not in body[:closed] or "if (!creatingEvent || writeBusy) return" not in body:
+    raise SystemExit("not ok - duplicate submission during deferred dispatch")
+for process in ("createProc", "updateProc"):
+    if f"{process}.running = false" in service:
+        raise SystemExit(f"not ok - a second save can interrupt {process}")
 if "mergeEvents(expanded)" not in service or "mergeEvent(expanded[i])" in service:
     raise SystemExit("not ok - optimistic recurring events must be merged in one batch")
 print("ok - create dialog closes before batched optimistic event creation")
@@ -138,7 +143,7 @@ for function in ("createEvent", "updateEvent", "deleteEvent"):
         raise SystemExit(f"not ok - {function} does not reject read-only calendars")
 if "function eventIsReadonly(event)" not in panel or "root.eventIsRecurring(event) || root.eventIsReadonly(event)" not in panel:
     raise SystemExit("not ok - read-only events still open the editor directly")
-if panel.count("visible: !root.eventIsReadonly(root.contextEvent)") < 2:
+if "visible: eventMenu.editable" not in panel or "!root.eventIsReadonly(entry)" not in panel:
     raise SystemExit("not ok - read-only event edit/remove actions are still visible")
 print("ok - read-only subscriptions expose no calendar mutations")
 PY
