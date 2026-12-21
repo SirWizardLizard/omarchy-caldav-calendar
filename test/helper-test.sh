@@ -457,16 +457,19 @@ mod = SourceFileLoader("omarchy_calendar_helper_recurrence", sys.argv[1]).load_m
 class Value:
   def get_tzid(self): return ""
   def is_date(self): return False
+  def is_utc(self): return True
+  def as_timet(self): return int(start.timestamp())
   def get_year(self): return 2026
   def get_month(self): return 8
   def get_day(self): return 1
-class Stamp:
+class Stamp(Value):
   def convert_to_zone(self, zone): return self
   def set_timezone(self, zone): pass
   def set_year(self, value): pass
   def set_month(self, value): pass
   def set_day(self, value): pass
 class Existing:
+  saved_dates = []
   rule = ""
   def as_ical_string(self): return "BEGIN:VEVENT\n" + self.rule + "\nEND:VEVENT"
   def __init__(self): self.recurrence_id = None
@@ -474,8 +477,8 @@ class Existing:
   def get_dtend(self): return Value()
   def set_summary(self, value): pass
   def set_location(self, value): pass
-  def set_dtstart(self, value): pass
-  def set_dtend(self, value): pass
+  def set_dtstart(self, value): self.saved_dates.append(value)
+  def set_dtend(self, value): self.saved_dates.append(value)
   def set_recurrenceid(self, value): self.recurrence_id = value
   def clone(self): return self
 class Client:
@@ -501,7 +504,10 @@ class ECal:
   OperationFlags = OperationFlags
 class Time:
   @staticmethod
-  def new_from_string(value): return Stamp()
+  def new_from_string(value):
+    stamp = Stamp()
+    stamp.date = value
+    return stamp
   @staticmethod
   def new_from_timet_with_zone(value, is_date, zone): return Stamp()
 class Timezone:
@@ -564,6 +570,17 @@ assert clients[-1].get_rids == ["20260801T100000Z"] and clients[-1].mods == ["th
 assert merged[-1][0]["rid"] == "20260801T100000Z" and merged[-1][1] is False
 mod.eds_update_event("cal", "uid", "20260801T100000Z", "All", start, end, False, "", "", "all", "cal")
 assert clients[-1].get_rids == [None] and clients[-1].mods == ["all"] and merged[-1][1] is True
+mod.eds_update_event("cal", "uid", "20260808", "Trip", start+timedelta(days=7), start+timedelta(days=10), True, "", "", "all", "cal")
+assert [stamp.date for stamp in Existing.saved_dates[-2:]] == ["20260801", "20260804"]
+Existing.rule = "RRULE:FREQ=WEEKLY;COUNT=3"
+saved_create = mod.eds_create_event
+mod.eds_create_event = lambda *args: args
+mod.mutate_cache = lambda action: None
+moved = mod.eds_update_event("cal", "uid", "20260808T100000Z", "Weekly", start+timedelta(days=7), end+timedelta(days=7), False, "", "", "all", "other")
+assert moved[2:4] == (start, end) and moved[7] == "FREQ=WEEKLY;COUNT=3"
+mod.eds_create_event = saved_create
+mod.mutate_cache = saved_mutate_cache
+Existing.rule = ""
 class MissingInstanceClient(Client):
   def get_object_sync(self, uid, rid, cancel):
     self.get_rids.append(rid)

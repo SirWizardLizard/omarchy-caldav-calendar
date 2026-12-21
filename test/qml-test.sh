@@ -81,7 +81,7 @@ import re
 import sys
 
 source = open(sys.argv[1]).read()
-section = re.search(r'text: "Repeat"(.*?)text: "Meeting"', source, re.S)
+section = re.search(r'id: repeatSection(.*?)id: repeatWarning', source, re.S)
 if section is None:
     raise SystemExit("not ok - recurrence controls are missing")
 controls = section.group(1)

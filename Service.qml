@@ -484,6 +484,8 @@ Item {
       copy.title = event.title
       copy.location = event.location
       copy.description = event.description
+      copy.meetingUrl = event.meetingUrl || ""
+      copy.meetingProvider = event.meetingProvider || ""
       copy.status = event.status || copy.status
       if (item.id === event.id) {
         copy.start = event.start

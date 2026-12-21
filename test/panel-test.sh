@@ -18,6 +18,13 @@ sed -e '/^  KeyboardPanel {/,/^    contentHeight: panel.fittedContentHeight/c\
   property alias title: titleField\
   property alias location: locationField\
   property alias actions: createActions\
+  property alias startPicker: startDate\
+  property alias startClock: startTime\
+  property alias endClock: endTime\
+  property alias preset: presetPicker\
+  property alias occurrenceCount: countField\
+  property alias allDayControl: allDay\
+  property alias meeting: meetingField\
   property alias browser: agenda\
   property alias list: agendaList\
   property alias details: eventMenu\
@@ -38,6 +45,11 @@ cd "$(dirname "$0")"
 case "$1" in
   create-event|update-event)
     [[ "$4" == "--request-id" && "$5" =~ ^[a-z0-9-]{1,64}$ ]] || exit 2
+    if [[ "$*" == *"--title Range check "* ]]; then
+      printf '%s\n' "$*" >> ranges
+      echo '{"ok":true,"event":{"id":"trip","uid":"trip","start":"2026-12-16","end":"2026-12-19","allDay":true,"title":"Range check","calendarId":"work"}}'
+      exit 0
+    fi
     printf '%s\n' "$*" >> "$1.calls"
     if [[ ! -e "$1.id" ]]; then
       echo "$5" > "$1.id"
@@ -73,4 +85,7 @@ done
 [[ $(grep -c -- '--calendar-id work --uid Series --rid  --scope all$' "$dir/helper/delete-event.calls") == 2 ]]
 [[ $(wc -l < "$dir/helper/remove-calendar.calls") == 1 ]]
 grep -q -- '--calendar-id omarchy-calendar-local-1$' "$dir/helper/remove-calendar.calls"
-echo "ok - panel navigation, drafts, agenda, read-only events, timed groups and confirmed removals"
+grep -q -- '--from 2026-12-16 --to 2026-12-19 --location Studio --description  --meeting-url  --meeting-kind none --all-day$' "$dir/helper/ranges"
+grep -q -- '--from 2026-12-18 --to 2026-12-21 .*--rrule FREQ=WEEKLY;BYDAY=FR;COUNT=120 .*--all-day$' "$dir/helper/ranges"
+[[ $(wc -l < "$dir/helper/ranges") == 2 ]]
+echo "ok - panel navigation, drafts, schedule and recurrence, event actions, agenda, settings and confirmed removals"

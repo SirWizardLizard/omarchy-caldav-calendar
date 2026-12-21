@@ -226,6 +226,21 @@ assert.equal(model.durationLabel(nextYear.minutes), '1h 30m')
 assert.equal(model.eventTiming('2026-08-31', '23:30', '24:00').minutes, 30)
 assert.equal(model.eventTiming('2026-08-31', '11:30 PM', '1 AM').endKey, '2026-09-01')
 assert.equal(model.eventTiming('2026-08-31', '22:00', '22:00'), null)
+assert.equal(model.clockInput('24:00', '12h'), '12:00 AM')
+assert.equal(model.clockInput('24:00', '24h'), '00:00')
+assert.equal(model.clockInput('12:00', '12h'), '12:00 PM')
+assert.equal(model.clockInput('9:07 pm', '24h'), '21:07')
+assert.equal(model.eventTiming('2026-08-31', '9 PM', '21:00'), null)
+assert.equal(model.eventTiming('2026-12-31', '23:30', '00:00', '2027-01-02').minutes, 1470)
+assert.equal(model.eventTiming('2026-12-31', '23:30', '00:00', '2026-12-30'), null)
+assert.equal(model.offsetDateKey('2027-01-01', -1), '2026-12-31')
+assert.equal(model.daysBetween('2026-03-07', '2026-03-09'), 2)
+assert.equal(model.daysBetween('2026-10-31', '2026-11-02'), 2)
+if (['America/Chicago', 'America/New_York'].includes(process.env.TZ)) {
+  assert.equal(model.eventTiming('2026-03-08', '01:30', '02:30'), null)
+  assert.equal(model.eventTiming('2026-03-08', '01:30', '03:30').minutes, 60)
+  assert.equal(model.eventTiming('2026-11-01', '00:30', '02:30').minutes, 180)
+}
 if (['America/Chicago', 'America/New_York'].includes(process.env.TZ)) {
   assert.equal(model.eventTiming('2026-03-07', '23:30', '03:30').minutes, 180)
   assert.equal(model.eventTiming('2026-10-31', '23:30', '03:30').minutes, 300)
@@ -319,6 +334,27 @@ assert.equal(model.summarizeRecurrence(weekday), 'Every weekday')
 assert.equal(model.serializeRecurrence(model.defaultRecurrence('2026-08-20')), '')
 assert.equal(model.nextOccurrenceDate('2026-08-21', weekly), '2026-08-25')
 assert.equal(model.nextOccurrenceDate('2026-08-25', weekly), '2026-08-25')
+function preview(key, rule) {
+  return model.recurrencePreview(key, model.parseRRule(rule, key))
+}
+assert.deepEqual(preview('2026-12-16', 'FREQ=WEEKLY;BYDAY=FR;UNTIL=20261217'),
+  {first: '2026-12-18', dates: []})
+assert.deepEqual(preview('2026-12-16', 'FREQ=WEEKLY;BYDAY=FR;UNTIL=20261218').dates, ['2026-12-18'])
+assert.deepEqual(preview('2026-12-16', 'FREQ=WEEKLY;INTERVAL=2;BYDAY=WE,FR').dates,
+  ['2026-12-16', '2026-12-18', '2026-12-30'])
+assert.deepEqual(preview('2026-12-20', 'FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO').dates,
+  ['2026-12-20', '2026-12-28', '2027-01-03'])
+assert.deepEqual(preview('2026-12-19', 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;COUNT=1').dates, ['2026-12-21'])
+assert.deepEqual(preview('2026-12-16', 'FREQ=MONTHLY;BYMONTHDAY=31').dates,
+  ['2026-12-31', '2027-01-31', '2027-03-31'])
+assert.deepEqual(preview('2026-12-16', 'FREQ=MONTHLY;BYDAY=FR;BYSETPOS=-1').dates,
+  ['2026-12-25', '2027-01-29', '2027-02-26'])
+assert.deepEqual(preview('2026-12-16', 'FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29').dates,
+  ['2028-02-29', '2032-02-29', '2036-02-29'])
+assert.equal(preview('2026-12-16', 'FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30').first, '')
+assert.deepEqual(model.expandRecurringEvent({start: '2026-12-16', end: '2026-12-19', allDay: true},
+  'FREQ=WEEKLY;COUNT=2', localIso('2026-12-15', '08:00'), localIso('2026-12-31', '09:00')).map(e => e.end),
+  ['2026-12-19', '2026-12-26'])
 
 const gymWeek = model.viewRange('2026-08-25', 'week', 1)
 const expanded = model.expandRecurringEvent({
@@ -343,6 +379,12 @@ assert.equal(model.meetingFromText('https://meet.google.com/abc-defg-hij').provi
 assert.equal(model.meetingFromText('meet.google.com/moy-mhcz-ogi').url, 'https://meet.google.com/moy-mhcz-ogi')
 assert.equal(model.meetingFromText('zoom.us/j/123456789').provider, 'zoom')
 assert.equal(model.eventMeeting({ location: 'https://teams.microsoft.com/l/meetup-join/x' }).provider, 'teams')
+const meetUrl = 'https://meet.google.com/abc-defg-hij'
+assert.equal(model.eventRoom({location: 'Studio · ' + meetUrl}), 'Studio')
+assert.equal(model.eventRoom({location: meetUrl}), '')
+assert.equal(model.eventRoom({location: 'Studio · https://example.com · ' + meetUrl}), 'Studio · https://example.com')
+assert.equal(model.eventRoom({location: 'See ' + meetUrl + ' for details'}), 'See ' + meetUrl + ' for details')
+assert.equal(model.eventRoom({location: 'Studio', description: meetUrl}), 'Studio')
 assert.equal(model.meetingProviderLabel('zoom'), 'Zoom')
 assert.equal(model.normalizedReminderMinutes(10), 10)
 assert.equal(model.normalizedReminderMinutes('off'), 10)

@@ -54,6 +54,14 @@ ShellRoot {
     check(!!item, "click target missing")
     input.mouseClick(item, item.width / 2, item.height / 2, Qt.LeftButton, Qt.NoModifier, 5)
   }
+  function keyPress(key, modifiers) {
+    input.keyClick(key, modifiers || Qt.NoModifier, 5)
+  }
+  function typeNumber(field, n) {
+    field.forceActiveFocus()
+    field.selectAll()
+    for (var digit of String(n)) keyPress(Qt.Key_0 + Number(digit))
+  }
   function loadDay(calendars, events) {
     backend.cachedCalendars = calendars
     backend.cachedEvents = Model.normalizeEvents(events)
@@ -342,6 +350,193 @@ ShellRoot {
           break
         case 38:
           check(panel.creatingEvent && panel.title.text === "Keep me", "agenda and read-only mode preserve draft")
+          panel.cancelCreatingEvent()
+          panel.width = 720
+          test.loadDay([{id: "work", name: "Office"}, test.local], [])
+          panel.startCreatingEventAt(test.key, 9, 10)
+          break
+        case 39:
+          test.checkEditor()
+          check(!panel.location.visible && !panel.meeting.visible && !panel.preset.visible, "compact draft")
+          keyPress(Qt.Key_Tab)
+          check(panel.startPicker.activeFocus, "Tab to date")
+          keyPress(Qt.Key_Return)
+          keyPress(Qt.Key_Right)
+          keyPress(Qt.Key_Escape)
+          check(panel.startPicker.activeFocus && panel.createDateKey === test.key, "dismiss date picker first")
+          keyPress(Qt.Key_Space)
+          keyPress(Qt.Key_Right)
+          keyPress(Qt.Key_Return)
+          check(panel.createDateKey === "2026-12-17", "choose date by keyboard")
+          keyPress(Qt.Key_Tab)
+          check(panel.startClock.editing, "Tab to Start")
+          keyPress(Qt.Key_2)
+          keyPress(Qt.Key_P)
+          keyPress(Qt.Key_M)
+          check(panel.createStartTime === "14:00" && panel.createEndTime === "15:00", "preserve the initial hour")
+          keyPress(Qt.Key_Down, Qt.AltModifier)
+          keyPress(Qt.Key_Escape)
+          check(panel.startClock.editing && panel.creatingEvent, "dismiss time picker first")
+          keyPress(Qt.Key_Up, Qt.ShiftModifier)
+          check(panel.createEndTime === "15:01", "exact minute stepping")
+          keyPress(Qt.Key_Tab)
+          check(panel.endClock.editing, "Tab to End")
+          keyPress(Qt.Key_Up)
+          panel.changeStart("13:30")
+          check(panel.createEndTime === "15:16", "respect adjusted End")
+          keyPress(Qt.Key_Tab)
+          check(panel.allDayControl.activeFocus, "Tab to All day")
+          keyPress(Qt.Key_Space)
+          check(panel.createAllDay, "keyboard switch")
+          click(find(panel, n => n.text === "Location"))
+          check(panel.location.activeFocus, "focus optional field")
+          panel.location.text = "Studio"
+          click(find(panel, n => n.text === "Location"))
+          check(!panel.location.visible && panel.location.text === "Studio", "collapsed value")
+          panel.cancelCreatingEvent()
+          panel.startCreatingEventAt(test.key, 9, 9.5)
+          panel.changeStart("23:30")
+          check(panel.timing.minutes === 30 && panel.endClock.display === "12:00 AM", "drag duration and midnight")
+          break
+        case 40:
+          click(find(panel, n => n.text === "Repeat"))
+          break
+        case 41:
+          check(panel.preset.popupOpen, "repeat presets")
+          keyPress(Qt.Key_Escape)
+          check(panel.creatingEvent && !panel.preset.popupOpen, "dismiss presets first")
+          panel.selectPreset("custom")
+          panel.toggleRecurrenceWeekday(5)
+          panel.toggleRecurrenceWeekday(3)
+          check(panel.firstKey === "2026-12-18" && panel.createDateKey === test.key, "separate first occurrence")
+          panel.patchRecurrence({end:"until",until:"2026-12-17"})
+          panel.commitCreatingEvent()
+          check(!panel.savePending && panel.repeatError.includes("Dec 18"), "reject ending before first occurrence")
+          panel.selectPreset("never")
+          check(panel.createDateKey === test.key && panel.firstKey === test.key, "turning off repeat restores date")
+          panel.selectPreset("custom")
+          panel.toggleRecurrenceWeekday(5)
+          panel.toggleRecurrenceWeekday(3)
+          panel.patchRecurrence({end:"count"})
+          panel.createAllDay = true
+          panel.createThroughKey = "2026-12-18"
+          panel.title.text = "Range check"
+          break
+        case 42:
+          for (var count of [1, 50, 730, 120]) {
+            typeNumber(panel.occurrenceCount, count)
+            check(panel.createRecurrence.count === count && !panel.repeatError, "type count " + count)
+          }
+          typeNumber(panel.occurrenceCount, 731)
+          check(!!panel.repeatError, "reject out-of-range count")
+          typeNumber(panel.occurrenceCount, 120)
+          keyPress(Qt.Key_Return, Qt.ControlModifier)
+          break
+        case 43:
+          check(!panel.hasDraft, "Ctrl+Enter submits from count")
+          panel.startEditingEvent({calendarId:"work", uid:"trip", id:"trip", allDay:true, start:test.key,
+            end:"2026-12-19", title:"Trip", location:"Studio · https://meet.google.com/abc-defg-hij"}, "single")
+          break
+        case 44:
+          check(panel.createThroughKey === "2026-12-18" && panel.location.visible && panel.location.text === "Studio"
+            && panel.meeting.visible && panel.meeting.text.includes("meet.google.com"), "inclusive dates and separate fields")
+          panel.meeting.forceActiveFocus()
+          panel.meeting.selectAll()
+          keyPress(Qt.Key_Backspace)
+          panel.title.text = "Range check"
+          panel.title.forceActiveFocus()
+          keyPress(Qt.Key_Return)
+          break
+        case 45:
+          check(!panel.hasDraft, "Enter submits from title")
+          var multi = Object.assign(test.event("Trip", "08:30", "09:45"), {end:Model.dateTimeIso("2026-12-19", "09:45")})
+          panel.startEditingEvent(multi, "single")
+          check(panel.timing.start === multi.start && panel.timing.end === multi.end, "multi-day edit")
+          panel.setCreateDate("2026-12-17")
+          check(panel.timing.endKey === "2026-12-20", "move timed range")
+          panel.cancelCreatingEvent()
+          panel.openEventMenu(test.series, null)
+          break
+        case 46:
+          check(!find(panel.details.contentItem, n => n.text === "Delete series"), "defer delete")
+          click(find(panel.details.contentItem, n => n.text === "Edit…"))
+          check(!find(panel.details.contentItem, n => n.text === "This occurrence"), "missing instance has no edit option")
+          keyPress(Qt.Key_Escape)
+          check(panel.details.opened && panel.details.actionMode === "", "back from edit scope")
+          click(find(panel.details.contentItem, n => n.text === "More…"))
+          check(find(panel.details.contentItem, n => n.text === "Delete series"), "More exposes series removal")
+          panel.closeEventMenu()
+          panel.openEventMenu(Object.assign({}, test.series, {rid:"20261216T090000"}), null)
+          break
+        case 47:
+          click(find(panel.details.contentItem, n => n.text === "Edit…"))
+          break
+        case 48:
+          click(find(panel.details.contentItem, n => n.text === "This occurrence"))
+          check(panel.editScope === "this" && find(panel, n => n.text === "Edit this occurrence"), "scope heading")
+          panel.cancelCreatingEvent()
+          backend.cachedCalendars = Array.from({length:8}, (_, i) => ({id:"sample"+i,name:"Sample "+i}))
+          panel.height = 500
+          panel.startSettings()
+          break
+        case 49:
+          var save = find(panel, n => n.text === "Save changes")
+          check(!save.enabled && save.mapToItem(panel,0,0).y + save.height <= panel.height, "pinned clean settings footer")
+          check(!panel.hoursExpanded, "collapsed hours")
+          click(find(panel, n => n.text === "24-hour"))
+          check(save.enabled && panel.settingsChanged, "dirty preferences")
+          keyPress(Qt.Key_Escape)
+          break
+        case 50:
+          check(panel.confirm.opened && panel.confirm.action === "Discard changes", "protect preferences on Escape")
+          keyPress(Qt.Key_Escape)
+          check(panel.showingSettings && panel.draftTimeFormat === "24h", "keep preferences")
+          click(find(panel, n => n.text === "Cancel"))
+          panel.confirm.accept()
+          check(!panel.showingSettings && panel.timeFormat === "12h", "confirmed discard")
+          panel.startSettings()
+          keyPress(Qt.Key_Escape)
+          check(!panel.showingSettings, "clean Escape")
+          panel.startSettings()
+          panel.hoursExpanded = true
+          panel.draftCustomWeekEndHour = 7
+          check(!!panel.settingsError && !find(panel, n => n.text === "Save changes").enabled, "invalid hour range")
+          panel.draftCustomWeekEndHour = 16
+          panel.draftTimeFormat = "24h"
+          panel.draftReminderMinutes = "0"
+          break
+        case 51:
+          var apply = find(panel, n => n.text === "Save changes")
+          check(apply.enabled && apply.mapToItem(panel,0,0).y + apply.height <= panel.height, "footer after expanding hours")
+          click(apply)
+          check(!panel.showingSettings && panel.reminderMinutes === 0 && panel.customWeekEndHour === 16, "save preferences")
+          test.loadDay([test.local], [])
+          panel.startCreatingEventAt("2026-12-31", 23.5, 24)
+          check(panel.endClock.display === "00:00" && panel.timing.minutes === 30, "24-hour midnight")
+          panel.cancelCreatingEvent()
+          panel.startCreatingEventAt(test.key, 9, 10)
+          break
+        case 52:
+          click(find(panel, n => n.text === "End date"))
+          break
+        case 53:
+          keyPress(Qt.Key_Right)
+          keyPress(Qt.Key_Return)
+          check(panel.createEndKey === "2026-12-17" && panel.timing.minutes === 1500, "explicit end date")
+          panel.repeatOpen = true
+          panel.selectPreset("custom")
+          panel.locationOpen = true
+          panel.meetingOpen = true
+          panel.height = 360
+          break
+        case 54:
+          var point = panel.actions.mapToItem(panel,0,0)
+          check(point.y > 0 && point.y + panel.actions.height <= panel.height, "actions stay visible in tall draft")
+          panel.meeting.forceActiveFocus()
+          break
+        case 55:
+          check(panel.meeting.mapToItem(panel,0,0).y + panel.meeting.height < panel.actions.mapToItem(panel,0,0).y,
+            "scroll focused field above pinned footer")
           console.log("panel workflows passed")
           Qt.quit()
         }

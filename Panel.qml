@@ -48,16 +48,52 @@ Panel {
   property string setupUrl: ""
   property string setupUser: ""
   property string setupPassword: ""
-  property string settingsError: ""
+  readonly property string settingsError: draftCustomWeekEndHour <= draftCustomWeekStartHour
+    ? "Week hours must end after they start." : draftCustomDayEndHour <= draftCustomDayStartHour
+    ? "Day hours must end after they start." : ""
+  property string settingsBaseline: ""
+  property bool hoursExpanded: false
+  readonly property bool settingsChanged: showingSettings && settingsSignature() !== settingsBaseline
   property bool appliedDefaultView: false
   property string createCalendarId: ""
   property string createStartTime: "09:00"
   property string createEndTime: "10:00"
-  readonly property var timing: creatingEvent && !createAllDay ? Model.eventTiming(createDateKey, createStartTime, createEndTime) : null
+  property string createThroughKey: ""
+  property string createEndKey: ""
+  property int initialMinutes: 60
+  property bool endAdjusted: false
+  property string automaticEnd: ""
+  property bool repeatOpen: false
+  property bool customRepeat: false
+  property bool locationOpen: false
+  property bool meetingOpen: false
+  property bool validateDraft: false
+  readonly property bool draftChanged: hasDraft && (saveFailed || draftSignature() !== draftBaseline)
+  readonly property var preview: Model.recurrencePreview(createDateKey, createRecurrence)
+  readonly property string firstKey: preview.first || createDateKey
+  readonly property int seriesShift: Model.daysBetween(createDateKey, firstKey)
+  readonly property var timing: creatingEvent && !createAllDay ? draftTiming() : null
+  readonly property string scheduleError: {
+    if (createAllDay) return createThroughKey < createDateKey ? "Through must be on or after the start date." : ""
+    if (timing) return ""
+    if (createEndKey && createEndKey < createDateKey) return "Choose an end date on or after the start date."
+    if (createStartTime === createEndTime) return "Choose a later end time or a different end date."
+    return "Enter valid local times, such as 2:15 PM or 14:15."
+  }
+  readonly property string repeatError: {
+    if (createRecurrence.freq === "never") return ""
+    if (!intervalField.valid) return "Enter an interval from 1 to 30."
+    if (createRecurrence.end === "count" && !countField.valid) return "Enter a count from 1 to 730."
+    if (!preview.first) return "That date never occurs. Choose another day."
+    if (!preview.dates.length) return "Choose an end date on or after " + Model.formatDateKey(preview.first) + "."
+    return ""
+  }
+  readonly property bool invalidMeeting: createMeetingUrl.trim() !== "" && !Model.meetingFromText(createMeetingUrl).url
   property bool createAllDay: false
   property string createMeetingUrl: ""
   property var createRecurrence: Model.defaultRecurrence(todayKey)
   property string editScope: "this"
+  readonly property bool editingSeries: !!editingEvent && editScope === "all" && eventIsRecurring(editingEvent)
   property var contextEvent: null
   property date now: new Date()
   property string draftTimeFormat: "12h"
@@ -270,7 +306,7 @@ Panel {
     var last = Math.max(startHour, endHour)
     if (last <= first) last = first + fixedEventDurationMinutes / 60
     selectedKey = dayKey
-    startDraft(null, "all", dayKey, slotValueFromHour(first), slotValueFromHour(last))
+    startDraft(null, "all", dayKey, slotValueFromHour(first), slotValueFromHour(last > 24 ? last - 24 : last))
   }
 
   function beginTimeSelection(dayKey, hour) {
@@ -313,7 +349,7 @@ Panel {
     setupPassword = ""
     showingSetup = true
     Qt.callLater(function() {
-      if (root.showingSetup) calendarScroll.contentY = Math.max(0, Math.min(setupForm.mapToItem(contentWrap, 0, 0).y,
+      if (root.showingSetup) calendarScroll.contentY = Math.max(0, Math.min(preferences.setupItem.mapToItem(contentWrap, 0, 0).y,
         calendarScroll.contentHeight - calendarScroll.height))
     })
   }
@@ -329,26 +365,38 @@ Panel {
 
   function startSettings() {
     hideEditor()
-    showingSetup = false
-    settingsError = ""
-    setupError = ""
+    cancelSetup()
     setupKind = "caldav"
-    setupName = "Calendar"
-    setupUrl = ""
-    setupUser = ""
-    setupPassword = ""
-    showingSettings = true
     loadSettingsDraft()
+    settingsBaseline = settingsSignature()
+    hoursExpanded = false
+    showingSettings = true
+    calendarScroll.cancelFlick()
+    calendarScroll.contentY = 0
+    preferences.forceActiveFocus()
+  }
+
+  function settingsSignature() {
+    return JSON.stringify([draftTimeFormat, draftWeekStartDay, draftDefaultView, draftShowWeekNumbers,
+      draftCustomWeekStartHour, draftCustomWeekEndHour, draftCustomDayStartHour, draftCustomDayEndHour,
+      draftDefaultCalendarId, draftReminderMinutes, draftCalendarNames, draftCalendarColors])
+  }
+
+  function requestCancelSettings() {
+    if (!settingsChanged) return cancelSettings()
+    confirmation.ask("Discard changes", "Calendar settings", "Your unsaved preferences will be lost.", root.cancelSettings, true)
   }
 
   function cancelSettings() {
+    cancelSetup()
     showingSettings = false
-    settingsError = ""
-    Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
+    Qt.callLater(function() {
+      if (keyCatcher && !root.showingSettings && !root.creatingEvent) keyCatcher.forceActiveFocus()
+    })
   }
 
   function toggleSettings() {
-    if (showingSettings) cancelSettings()
+    if (showingSettings) requestCancelSettings()
     else startSettings()
   }
 
@@ -357,14 +405,7 @@ Panel {
   }
 
   function saveSettings() {
-    if (draftCustomWeekEndHour <= draftCustomWeekStartHour) {
-      settingsError = "Week hours must end after they start."
-      return
-    }
-    if (draftCustomDayEndHour <= draftCustomDayStartHour) {
-      settingsError = "Day hours must end after they start."
-      return
-    }
+    if (!settingsChanged || settingsError) return
     persistSettings({
       timeFormat: draftTimeFormat,
       weekStartDay: parseInt(draftWeekStartDay, 10),
@@ -384,7 +425,7 @@ Panel {
       calendarService.updateCalendars(root.calendarAppearanceEntries(), draftCalendarNames, draftCalendarColors)
     }
     appliedDefaultView = false
-    showingSettings = false
+    cancelSettings()
     refresh()
   }
 
@@ -416,7 +457,6 @@ Panel {
     draftReminderMinutes = "10"
     draftCalendarNames = ({})
     draftCalendarColors = ({})
-    settingsError = ""
   }
 
   function pad2(value) {
@@ -441,13 +481,6 @@ Panel {
     if (isNaN(parsed)) return "09:00"
     var date = new Date(parsed)
     return slotValueFromMinutes(date.getHours() * 60 + date.getMinutes(), false)
-  }
-
-  function timeSlotChoices(include24, format) {
-    var result = []
-    var last = include24 ? 24 * 60 : 23 * 60 + 30
-    for (var minutes = 0; minutes <= last; minutes += 30) result.push({ value: slotValueFromMinutes(minutes), label: timeText(minutes / 60, format || root.timeFormat) })
-    return result
   }
 
   function hourChoices(include24, format) {
@@ -564,6 +597,7 @@ Panel {
   function openEventMenu(event, item, mouse) {
     root.contextEvent = event
     eventMenu.copied = false
+    eventMenu.actionMode = ""
     eventMenu.showNear(item)
   }
 
@@ -684,7 +718,23 @@ Panel {
   // The form owns one in-memory draft, even while hidden or awaiting the helper.
   function draftSignature() {
     return JSON.stringify([titleField.text, createDateKey, createAllDay, createStartTime,
-      createEndTime, createMeetingUrl, locationField.text, createCalendarId, createRecurrence])
+      createEndTime, createThroughKey, createEndKey, createMeetingUrl, locationField.text, createCalendarId,
+      createRecurrence, intervalField.valid, countField.valid])
+  }
+
+  function reveal(item) {
+    if (!item || !item.visible || !(creatingEvent || showingSettings)) return
+    var node = item
+    while (node && node !== calendarColumn) {
+      if (node instanceof ActionFooter) return
+      node = node.parent
+    }
+    if (!node || item === preferences) return
+    var top = item.mapToItem(contentWrap, 0, 0).y
+    var bottom = top + item.height + Style.spacing.controlHeight + Style.space(28)
+    var limit = Math.max(0, calendarScroll.contentHeight - calendarScroll.height)
+    var y = Math.min(top - Style.space(8), Math.max(calendarScroll.contentY, bottom - calendarScroll.height))
+    calendarScroll.contentY = Math.max(0, Math.min(limit, y))
   }
 
   function showEditor() {
@@ -737,17 +787,31 @@ Panel {
 
   function startDraft(event, scope, key, start, end) {
     createError = ""
+    validateDraft = false
     editingEvent = event
     editScope = scope
     createDateKey = key
     createAllDay = !!(event && event.allDay)
     createCalendarId = (event && event.calendarId) || selectedWritableCalendarId()
     createStartTime = start
-    createEndTime = end
+    createEndTime = end === "24:00" ? "00:00" : end
+    var exclusiveEnd = createAllDay ? String(event.end || "").slice(0, 10) : ""
+    createThroughKey = exclusiveEnd > key ? Model.offsetDateKey(exclusiveEnd, -1) : key
+    var last = event && !createAllDay ? Model.localDateKeyFromIso(event.end) : end === "24:00" ? Model.nextDateKey(key) : ""
+    createEndKey = last > key ? last : ""
+    automaticEnd = ""
+    endAdjusted = false
     createRecurrence = Model.defaultRecurrence(key)
-    createMeetingUrl = (event && event.meetingUrl) || ""
+    initialMinutes = draftTiming()?.minutes || fixedEventDurationMinutes
+    repeatOpen = false
+    customRepeat = false
+    intervalField.reset()
+    countField.reset()
+    createMeetingUrl = Model.eventMeeting(event).url
     titleField.text = (event && event.title) || ""
-    locationField.text = (event && event.location) || ""
+    locationField.text = Model.eventRoom(event)
+    locationOpen = locationField.text !== ""
+    meetingOpen = createMeetingUrl !== ""
     draftBaseline = draftSignature()
     showEditor()
   }
@@ -766,8 +830,56 @@ Panel {
   }
 
   function setCreateDate(key) {
+    var shift = Model.daysBetween(createDateKey, key)
+    createThroughKey = Model.offsetDateKey(createThroughKey, shift)
+    if (createEndKey) createEndKey = Model.offsetDateKey(createEndKey, shift)
+    automaticEnd = ""
     createDateKey = key
     createRecurrence = Model.recurrenceForDate(createRecurrence, key)
+  }
+
+  function draftTiming() {
+    // Preserve seconds and the offset of an ambiguous fall-back hour on edits.
+    if (Model.parseTimeText(createStartTime)?.hour === 24) return null
+    if (editingEvent && !editingEvent.allDay && firstKey === Model.eventDateKey(editingEvent)
+        && createStartTime === slotValueFromIso(editingEvent.start) && createEndTime === slotValueFromIso(editingEvent.end)
+        && (createEndKey || firstKey) === Model.localDateKeyFromIso(editingEvent.end))
+      return Model.timingFromInstants(editingEvent.start, editingEvent.end)
+    if (automaticEnd && !endAdjusted && !seriesShift && createEndTime === slotValueFromIso(automaticEnd))
+      return Model.timingFromInstants(Model.dateTimeIso(firstKey, createStartTime), automaticEnd)
+    return Model.eventTiming(firstKey, createStartTime, createEndTime,
+      createEndKey ? Model.offsetDateKey(createEndKey, seriesShift) : "")
+  }
+
+  function changeStart(value) {
+    createStartTime = value
+    automaticEnd = ""
+    if (endAdjusted || Model.parseTimeText(value)?.hour === 24) return
+    var start = Model.dateTimeIso(createDateKey, value)
+    if (!start) return
+    automaticEnd = new Date(Date.parse(start) + initialMinutes * 60000).toISOString()
+    var key = Model.localDateKeyFromIso(automaticEnd)
+    createEndKey = key === createDateKey ? "" : key
+    createEndTime = slotValueFromIso(automaticEnd)
+  }
+
+  function changeEnd(value) {
+    if (!endAdjusted && initialMinutes < 1440) createEndKey = ""
+    endAdjusted = true
+    createEndTime = value
+    if (value === "24:00") {
+      createEndTime = "00:00"
+      createEndKey = Model.nextDateKey(createDateKey)
+    }
+  }
+
+  function selectPreset(freq) {
+    customRepeat = freq === "custom"
+    if (customRepeat && createRecurrence.freq !== "never") return
+    createRecurrence = Model.defaultRecurrence(createDateKey)
+    intervalField.reset()
+    countField.reset()
+    setRecurrenceFreq(customRepeat ? "weekly" : freq)
   }
 
   function patchRecurrence(patch) {
@@ -790,7 +902,6 @@ Panel {
     else if (freq === "weekly") next.weekdays = Model.normalizedWeekdays(null, date.getDay())
     next.weekday = date.getDay()
     createRecurrence = next
-    createDateKey = Model.nextOccurrenceDate(createDateKey, next)
   }
 
   function toggleRecurrenceWeekday(day) {
@@ -801,37 +912,28 @@ Panel {
     next.freq = "weekly"
     next.weekdaysOnly = false
     createRecurrence = next
-    createDateKey = Model.nextOccurrenceDate(createDateKey, next)
   }
 
-  function setMonthlyChoice(value) {
-    if (value === "bymonthday") patchRecurrence({ monthlyMode: "bymonthday" })
-    else patchRecurrence({ monthlyMode: "byday", bysetpos: parseInt(String(value).split(":")[1], 10) || 1 })
-  }
-
-  function setYearlyChoice(value) {
-    if (value === "bymonthday") patchRecurrence({ yearlyMode: "bymonthday" })
-    else patchRecurrence({ yearlyMode: "byday", bysetpos: parseInt(String(value).split(":")[1], 10) || 1 })
-  }
-
-  function recurrenceIntervalLabel() {
-    var freq = createRecurrence.freq
-    var plural = createRecurrence.interval === 1 ? "" : "s"
-    if (freq === "daily") return "day" + plural
-    if (freq === "monthly") return "month" + plural
-    if (freq === "yearly") return "year" + plural
-    return "week" + plural
+  function validateSchedule() {
+    validateDraft = true
+    if (scheduleError || repeatError || invalidMeeting) {
+      if (repeatError) repeatOpen = true
+      if (invalidMeeting) meetingOpen = true
+      Qt.callLater(function() {
+        if (root.scheduleError) root.reveal(scheduleWarning)
+        else if (root.repeatError) root.reveal(repeatWarning)
+        else meetingField.forceActiveFocus()
+      })
+      return false
+    }
+    return true
   }
 
   function commitCreatingEvent() {
     if (!creatingEvent || writeBusy) return
-    createDateKey = Model.nextOccurrenceDate(createDateKey, createRecurrence)
-    var startIso = createAllDay ? createDateKey : timing?.start
-    var endIso = createAllDay ? Model.nextDateKey(createDateKey) : timing?.end
-    if (!startIso || !endIso) {
-      createError = createAllDay ? "Choose a date." : (createStartTime === createEndTime ? "End time must be after start time." : "Choose a start and end time.")
-      return
-    }
+    if (!validateSchedule()) return
+    var startIso = createAllDay ? firstKey : timing.start
+    var endIso = createAllDay ? Model.offsetDateKey(createThroughKey, 1 + seriesShift) : timing.end
     if (!calendarService) {
       createError = "Calendar service is not loaded."
       return
@@ -841,15 +943,13 @@ Panel {
       createError = "No writable calendar is available."
       return
     }
-    var meetingInput = String(root.createMeetingUrl || "").trim()
-    var meeting = meetingInput ? Model.meetingFromText(meetingInput) : { url: "", provider: "" }
-    if (meetingInput && !meeting.url) {
-      createError = "Paste a Zoom, Google Meet, or Teams link."
-      return
-    }
-    var meetingUrl = meeting.url
+    var meetingUrl = Model.meetingFromText(createMeetingUrl).url
     var location = locationField.text
-    if (meetingUrl && location.indexOf(meetingUrl) < 0 && location.indexOf(meetingInput) < 0) location = location ? (location + " · " + meetingUrl) : meetingUrl
+    // A native invitation can carry its link in the description or conference
+    // metadata. Keep it there on a title-only edit.
+    if (editingEvent && meetingUrl === Model.eventMeeting(editingEvent).url && Model.eventRoom(editingEvent) === editingEvent.location)
+      meetingUrl = ""
+    if (meetingUrl && !location.includes(meetingUrl)) location = location ? location + " · " + meetingUrl : meetingUrl
     var service = calendarService
     var editedEvent = editingEvent
     var title = titleField.text
@@ -959,7 +1059,7 @@ Panel {
     bar: root.bar
     open: root.opened
     centerOnBar: true
-    focusTarget: root.creatingEvent ? titleField : keyCatcher
+    focusTarget: root.creatingEvent ? titleField : root.showingSettings ? preferences : keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(root.compactEds ? 640 : (root.showDayPanel ? 1080 : 860)))
     contentHeight: panel.fittedContentHeight(calendarScroll.anchors.topMargin + calendarScroll.contentHeight)
 
@@ -984,7 +1084,7 @@ Panel {
         if (dy !== 0 && root.viewMode === "month") root.movePeriod(dy * 12)
       }
       onActivateRequested: if (!root.showingSettings) root.goToToday()
-      onCloseRequested: root.showingSettings ? root.cancelSettings() : root.close()
+      onCloseRequested: root.showingSettings ? root.requestCancelSettings() : root.close()
       onTabRequested: function(direction) { if (!root.showingSettings) root.switchPanel(direction) }
       onTextKey: function(t) {
         if (root.showingSettings) return
@@ -1127,6 +1227,19 @@ Panel {
         }
       }
 
+      Connections {
+        target: keyCatcher.Window.window
+        function onActiveFocusItemChanged() {
+          if (root.creatingEvent || root.showingSettings)
+            Qt.callLater(function() { root.reveal(keyCatcher.Window.window?.activeFocusItem) })
+        }
+      }
+      Shortcut {
+        sequences: ["Ctrl+Return", "Ctrl+Enter"]
+        enabled: keyCatcher.visible && root.creatingEvent && !confirmation.visible
+        onActivated: root.commitCreatingEvent()
+      }
+
       Flickable {
         id: calendarScroll
         anchors.fill: parent
@@ -1147,7 +1260,7 @@ Panel {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: Style.space(12)
 
-            SettingsPage { visible: root.showingSettings; width: parent.width }
+            SettingsPage { id: preferences; visible: root.showingSettings; width: parent.width }
 
             Rectangle {
               visible: root.creatingEvent && !root.showingSettings
@@ -1165,153 +1278,207 @@ Panel {
                 anchors.margins: Style.space(10)
                 spacing: Style.space(8)
 
-                Text {
+                Item {
                   width: parent.width
-                  text: root.editingEvent
-                    ? (root.editScope === "all" && root.eventIsRecurring(root.editingEvent) ? "Edit series" : "Edit event")
-                    : "New event"
-                  color: Commons.Color.foreground
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                  font.pixelSize: Style.font.body
-                  font.bold: true
+                  height: Style.spacing.controlHeight
+                  PopupLabel {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width - calendarPicker.width - Style.space(12)
+                    font.bold: true
+                    text: !root.editingEvent ? "New event" : !root.eventIsRecurring(root.editingEvent)
+                      ? "Edit event" : root.editScope === "all" ? "Edit entire series" : "Edit this occurrence"
+                  }
+                  Row {
+                    id: calendarPicker
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(8)
+                    Rectangle {
+                      width: Style.space(10)
+                      height: width
+                      radius: width / 2
+                      anchors.verticalCenter: parent.verticalCenter
+                      color: root.eventColor({ calendarId: root.createCalendarId })
+                    }
+                    Dropdown {
+                      id: createCalendarDropdown
+                      width: Math.min(createForm.width * 0.48, Style.space(300))
+                      showLabel: false
+                      value: root.createCalendarId
+                      options: root.writableCalendarOptions()
+                      visible: options.length > 1
+                      onChanged: function(value) {
+                        root.createCalendarId = value
+                        createCalendarDropdown.value = Qt.binding(function() { return root.createCalendarId })
+                      }
+                    }
+                    FieldLabel {
+                      visible: !createCalendarDropdown.visible
+                      text: createCalendarDropdown.currentLabel() || "No writable calendar"
+                      textFormat: Text.PlainText
+                      font.pixelSize: Style.font.bodySmall
+                      font.bold: false
+                      width: Math.min(implicitWidth, createCalendarDropdown.width)
+                      elide: Text.ElideRight
+                    }
+                  }
                 }
 
-                TextField { id: titleField; width: parent.width; placeholderText: "Add title"; onAccepted: root.commitCreatingEvent() }
+                TextField {
+                  id: titleField
+                  width: parent.width
+                  placeholderText: "Add title"
+                  onAccepted: root.commitCreatingEvent()
+                }
 
                 Flow {
                   width: parent.width
-                  spacing: Style.space(12)
+                  spacing: Style.space(10)
                   DatePicker {
-                    label: "Date"
+                    id: startDate
+                    label: root.editingSeries ? "Occurrence" : "Date"
+                    enabled: !root.editingSeries
                     value: root.createDateKey
                     onChanged: function(value) { root.setCreateDate(value) }
                   }
-                  Column {
-                    spacing: Style.space(4)
-                    Text {
-                      text: "All day"
-                      color: Commons.Color.foreground
-                      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
-                    }
-                    ToggleSwitch {
-                      checked: root.createAllDay
-                      onToggled: root.createAllDay = !root.createAllDay
-                    }
-                  }
                   TimePicker {
+                    id: startTime
                     visible: !root.createAllDay
                     label: "Start"
                     value: root.createStartTime
-                    onChanged: function(value) { root.createStartTime = value }
-                  }
-                  Text {
-                    visible: !root.createAllDay
-                    topPadding: Style.space(23)
-                    text: "–"
-                    color: root.secondaryText
-                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                    font.pixelSize: Style.font.body
+                    onChanged: function(value) { root.changeStart(value) }
                   }
                   TimePicker {
+                    id: endTime
                     visible: !root.createAllDay
                     label: "End"
                     value: root.createEndTime
-                    onChanged: function(value) { root.createEndTime = value }
+                    allowMidnight: true
+                    onChanged: function(value) { root.changeEnd(value) }
+                  }
+                  DatePicker {
+                    visible: root.createAllDay
+                    label: "Through"
+                    value: root.createThroughKey
+                    onChanged: function(value) { root.createThroughKey = value }
                   }
                   Column {
                     visible: !!root.timing
                     spacing: Style.space(4)
-                    readonly property bool overnight: !!root.timing && root.timing.endKey !== root.createDateKey
-                    Text {
-                      text: parent.overnight ? "Next day" : "Duration"
-                      color: Commons.Color.foreground
-                      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
-                    }
-                    Text {
-                      text: !root.timing ? "" : (parent.overnight
-                        ? Qt.formatDate(Model.dateFromKey(root.timing.endKey), "MMM d, yyyy") + " · " : "")
-                        + Model.durationLabel(root.timing.minutes)
+                    FieldLabel { text: "Duration" }
+                    FieldLabel {
                       height: Style.spacing.controlHeight
                       verticalAlignment: Text.AlignVCenter
-                      color: Commons.Color.foreground
-                      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                      text: root.timing ? Model.durationLabel(root.timing.minutes) : ""
                       font.pixelSize: Style.font.bodySmall
+                      font.bold: false
+                    }
+                  }
+                  Column {
+                    spacing: Style.space(4)
+                    FieldLabel { text: "All day" }
+                    FormSwitch {
+                      id: allDay
+                      accessibleName: "All day"
+                      height: Style.spacing.controlHeight
+                      checked: root.createAllDay
+                      onToggled: root.createAllDay = !root.createAllDay
                     }
                   }
                 }
 
+                Row {
+                  visible: !root.createAllDay && (!!root.createEndKey || (!!root.timing && root.timing.endKey !== root.firstKey))
+                  spacing: Style.space(8)
+                  FieldLabel {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.timing?.endKey === Model.nextDateKey(root.firstKey) ? "Next day" : "End date"
+                  }
+                  DatePicker {
+                    id: endDate
+                    onClosed: {
+                      if (root.createEndKey === root.createDateKey) root.createEndKey = ""
+                      if (!root.createEndKey && endDateButton.visible) endDateButton.forceActiveFocus()
+                    }
+                    showLabel: false
+                    value: root.createEndKey || Model.nextDateKey(root.createDateKey)
+                    onChanged: function(value) {
+                      root.endAdjusted = true
+                      root.createEndKey = value === root.createDateKey ? "" : value
+                    }
+                  }
+                }
+                FormWarning {
+                  id: scheduleWarning
+                  text: root.scheduleError
+                  visible: text !== "" && (root.validateDraft || (!startTime.editing && !endTime.editing))
+                }
+                PopupLabel {
+                  visible: root.editingSeries
+                  text: "Changes apply to every occurrence. The first date and repeat rule stay the same."
+                  font.pixelSize: Style.font.caption
+                  color: root.secondaryText
+                }
+
                 Column {
-                  visible: !root.editingEvent
+                  id: repeatSection
+                  visible: !root.editingEvent && root.repeatOpen
                   width: parent.width
                   spacing: Style.space(6)
-
-                  Text {
-                    text: "Repeat"
-                    color: Commons.Color.foreground
-                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                    font.pixelSize: Style.font.caption
-                    font.bold: true
-                  }
-
                   Flow {
                     width: parent.width
                     spacing: Style.space(8)
-
                     Dropdown {
-                      id: recurrenceFrequencyDropdown
-                      width: Style.space(168)
+                      id: presetPicker
+                      width: Style.space(260)
                       showLabel: false
-                      value: root.createRecurrence.freq
+                      value: root.customRepeat ? "custom" : root.createRecurrence.freq
+                      readonly property date day: Model.dateFromKey(root.createDateKey)
                       options: [
                         { value: "never", label: "Does not repeat" },
                         { value: "daily", label: "Daily" },
-                        { value: "weekly", label: "Weekly" },
-                        { value: "monthly", label: "Monthly" },
-                        { value: "yearly", label: "Yearly" }
+                        { value: "weekday", label: "Weekdays" },
+                        { value: "weekly", label: "Weekly on " + Qt.formatDate(day, "dddd") },
+                        { value: "monthly", label: "Monthly on day " + day.getDate() },
+                        { value: "yearly", label: "Yearly on " + Qt.formatDate(day, "MMM d") },
+                        { value: "custom", label: "Custom…" }
                       ]
-                      foreground: Commons.Color.foreground
-                      background: Commons.Color.popups.background
                       onChanged: function(value) {
-                        root.setRecurrenceFreq(value)
-                        root.restoreRecurrenceDropdownBinding(recurrenceFrequencyDropdown, "freq")
+                        root.selectPreset(value)
+                        presetPicker.value = Qt.binding(function() { return root.customRepeat ? "custom" : root.createRecurrence.freq })
                       }
                     }
-
                     Row {
-                      visible: root.createRecurrence.freq !== "never"
+                      visible: root.customRepeat
                       spacing: Style.space(6)
-                      height: Style.space(28)
-                      Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "every"
-                        color: Commons.Color.foreground
-                        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                        font.pixelSize: Style.font.bodySmall
+                      FieldLabel { anchors.verticalCenter: parent.verticalCenter; text: "Every" }
+                      NumberField {
+                        id: intervalField
+                        maximum: 30
+                        number: root.createRecurrence.interval
+                        onChanged: function(n) { root.patchRecurrence({ interval: n }) }
                       }
-                      TimeSpin {
-                        display: String(root.createRecurrence.interval)
-                        choices: {
-                          var list = []
-                          for (var n = 1; n <= 30; n++) list.push({ value: String(n), label: String(n) })
-                          return list
+                      Dropdown {
+                        id: recurrenceFrequencyDropdown
+                        width: Style.space(140)
+                        showLabel: false
+                        value: root.createRecurrence.freq
+                        options: ["daily", "weekly", "weekday", "monthly", "yearly"].map(function(freq, i) {
+                          var units = ["day", "week", "week (M–F)", "month", "year"]
+                          return { value: freq, label: i === 2 ? (root.createRecurrence.interval === 1 ? "week (M–F)" : "weeks (M–F)")
+                            : units[i] + (root.createRecurrence.interval === 1 ? "" : "s") }
+                        })
+                        onChanged: function(value) {
+                          root.setRecurrenceFreq(value)
+                          root.restoreRecurrenceDropdownBinding(recurrenceFrequencyDropdown, "freq")
                         }
-                        onAdjust: function(delta) { root.patchRecurrence({ interval: Math.max(1, Math.min(30, root.createRecurrence.interval + delta)) }) }
-                        onTyped: function(number) { root.patchRecurrence({ interval: Math.max(1, Math.min(30, number)) }) }
-                        onPicked: function(choice) { root.patchRecurrence({ interval: parseInt(choice, 10) || 1 }) }
-                      }
-                      Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: root.recurrenceIntervalLabel()
-                        color: Commons.Color.foreground
-                        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                        font.pixelSize: Style.font.bodySmall
                       }
                     }
-
+                  }
+                  Column {
+                    visible: root.customRepeat
+                    width: parent.width
+                    spacing: Style.space(6)
                     Row {
                       visible: root.createRecurrence.freq === "monthly"
                       spacing: Style.space(6)
@@ -1452,16 +1619,21 @@ Panel {
                     }
 
                     Row {
-                      visible: root.createRecurrence.freq !== "never"
-                      spacing: Style.space(6)
-                      height: Style.space(28)
-                      Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "ends"
-                        color: Commons.Color.foreground
-                        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                        font.pixelSize: Style.font.bodySmall
+                      visible: root.createRecurrence.freq === "weekly" || root.createRecurrence.freq === "weekday"
+                      spacing: Style.space(4)
+                      Repeater {
+                        model: Model.weekdayOrder(root.weekStart)
+                        FormButton {
+                          required property int modelData
+                          text: root.weekdayLabel(modelData)
+                          selected: root.createRecurrence.weekdays[modelData] === true
+                          onClicked: root.toggleRecurrenceWeekday(modelData)
+                        }
                       }
+                    }
+                    Row {
+                      spacing: Style.space(6)
+                      FieldLabel { anchors.verticalCenter: parent.verticalCenter; text: "Ends" }
                       Dropdown {
                         id: recurrenceEndDropdown
                         width: Style.space(120)
@@ -1472,8 +1644,6 @@ Panel {
                           { value: "until", label: "On date" },
                           { value: "count", label: "After" }
                         ]
-                        foreground: Commons.Color.foreground
-                        background: Commons.Color.popups.background
                         onChanged: function(value) {
                           root.patchRecurrence({ end: value })
                           root.restoreRecurrenceDropdownBinding(recurrenceEndDropdown, "end")
@@ -1482,150 +1652,126 @@ Panel {
                       DatePicker {
                         visible: root.createRecurrence.end === "until"
                         showLabel: false
-                        width: Style.space(150)
-                        value: root.createRecurrence.until || root.selectedKey
+                        value: root.createRecurrence.until || root.createDateKey
                         onChanged: function(value) { root.patchRecurrence({ until: value }) }
                       }
-                      TimeSpin {
+                      NumberField {
+                        id: countField
                         visible: root.createRecurrence.end === "count"
-                        display: String(root.createRecurrence.count)
-                        choices: {
-                          var list = []
-                          for (var n = 1; n <= 50; n++) list.push({ value: String(n), label: String(n) })
-                          return list
-                        }
-                        onAdjust: function(delta) { root.patchRecurrence({ count: Math.max(1, Math.min(730, root.createRecurrence.count + delta)) }) }
-                        onTyped: function(number) { root.patchRecurrence({ count: Math.max(1, Math.min(730, number)) }) }
-                        onPicked: function(choice) { root.patchRecurrence({ count: parseInt(choice, 10) || 1 }) }
+                        number: root.createRecurrence.count
+                        maximum: 730
+                        onChanged: function(n) { root.patchRecurrence({ count: n }) }
                       }
-                      Text {
-                        visible: root.createRecurrence.end === "count"
+                      FieldLabel {
+                        visible: countField.visible
                         anchors.verticalCenter: parent.verticalCenter
-                        text: root.createRecurrence.count === 1 ? "time" : "times"
-                        color: Commons.Color.foreground
-                        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                        font.pixelSize: Style.font.bodySmall
+                        text: "times (1–730)"
+                        font.bold: false
                       }
                     }
                   }
-
-                  Row {
-                    visible: root.createRecurrence.freq === "weekly" || root.createRecurrence.freq === "weekday"
-                    spacing: Style.space(4)
-                    Repeater {
-                      model: Model.weekdayOrder(root.weekStart)
-                      WeekdayChip {
-                        required property int modelData
-                        day: modelData
-                        selected: root.createRecurrence.weekdays[modelData] === true
-                        onClicked: root.toggleRecurrenceWeekday(day)
-                      }
-                    }
+                  PopupLabel {
+                    visible: root.createRecurrence.freq !== "never" && !root.repeatError
+                    text: "Starts  " + root.preview.dates.map(function(key) {
+                      return Qt.formatDate(Model.dateFromKey(key), "ddd, MMM d, yyyy")
+                    }).join("   ·   ")
+                    font.pixelSize: Style.font.bodySmall
                   }
-
-                  Text {
-                    visible: root.createRecurrence.freq !== "never"
-                    width: parent.width
-                    text: Model.summarizeRecurrence(root.createRecurrence, root.createDateKey)
-                    color: Commons.Color.foreground
-                    wrapMode: Text.WordWrap
-                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                    font.pixelSize: Style.font.caption
-                   }
-                 }
-
-                 Column {
-                   width: parent.width
-                   spacing: Style.space(4)
-                   Text {
-                     text: "Meeting"
-                     color: Commons.Color.foreground
-                     font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                     font.pixelSize: Style.font.caption
-                     font.bold: true
-                   }
-                   TextField {
-                     width: parent.width
-                     height: Style.spacing.controlHeight
-                     text: root.createMeetingUrl
-                     placeholderText: "https://zoom.us/j/… or Meet / Teams link"
-                     onTextChanged: root.createMeetingUrl = text
-                     onAccepted: root.commitCreatingEvent()
-                   }
-                 }
-
-                 Row {
-                   width: parent.width
-                   spacing: Style.space(8)
-                   Column {
-                     width: calendarPicker.visible ? Math.round((parent.width - parent.spacing) / 2) : parent.width
-                    spacing: Style.space(4)
-                    Text {
-                      text: "Location"
-                      color: Commons.Color.foreground
-                      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
-                    }
-                    TextField {
-                      id: locationField
-                      width: parent.width
-                      height: Style.spacing.controlHeight
-                      verticalPadding: Math.max(2, Math.round((Style.spacing.controlHeight - font.pixelSize) / 2) - 2)
-                      placeholderText: "Add location"
-                      onAccepted: root.commitCreatingEvent()
-                    }
-                  }
-                  Column {
-                    id: calendarPicker
-                    visible: calendarService && root.writableCalendarOptions().length > 1
-                    width: Math.round((parent.width - parent.spacing) / 2)
-                    spacing: Style.space(4)
-                    Text {
-                      text: "Calendar"
-                      color: Commons.Color.foreground
-                      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
-                    }
-                    Dropdown {
-                      id: createCalendarDropdown
-                      width: parent.width
-                      implicitHeight: Style.spacing.controlHeight
-                      rowHeight: Style.spacing.controlHeight
-                      showLabel: false
-                      value: root.createCalendarId
-                      options: root.writableCalendarOptions()
-                      foreground: Commons.Color.foreground
-                      background: Commons.Color.popups.background
-                      onChanged: function(value) {
-                        root.createCalendarId = value
-                        createCalendarDropdown.value = Qt.binding(function() { return root.createCalendarId })
-                      }
-                    }
-                  }
+                  FormWarning { id: repeatWarning; text: root.repeatError }
                 }
-
-                Text {
-                  visible: root.createError !== ""
-                  width: parent.width
-                   text: root.createError
-                   textFormat: Text.PlainText
-                  color: Commons.Color.urgent
-                  wrapMode: Text.WordWrap
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                PopupLabel {
+                  visible: !root.repeatOpen && root.createRecurrence.freq !== "never"
+                  text: root.repeatError || Model.summarizeRecurrence(root.createRecurrence, root.firstKey)
+                  color: root.repeatError ? Commons.Color.urgent : Commons.Color.foreground
                   font.pixelSize: Style.font.bodySmall
                 }
-
-                Item {
+                TextField {
+                  id: locationField
+                  visible: root.locationOpen
                   width: parent.width
-                  height: createActions.implicitHeight
+                  placeholderText: "Add location"
+                  Accessible.name: "Location"
+                }
+                TextField {
+                  id: meetingField
+                  visible: root.meetingOpen
+                  width: parent.width
+                  text: root.createMeetingUrl
+                  placeholderText: "Paste a Zoom, Google Meet, or Teams link"
+                  Accessible.name: "Meeting link"
+                  onTextEdited: root.createMeetingUrl = text
+                }
+                FormWarning {
+                  text: "Paste a Zoom, Google Meet, or Teams link."
+                  visible: root.meetingOpen && root.invalidMeeting && (root.validateDraft || !meetingField.activeFocus)
+                }
+                FormWarning { text: root.createError }
+                ActionFooter {
+                  controlHeight: Math.max(createActions.implicitHeight, optionalActions.implicitHeight)
+                  Flow {
+                    id: optionalActions
+                    anchors.bottom: parent.bottom
+                    width: Math.max(0, parent.width - createActions.width - Style.space(8))
+                    spacing: Style.space(6)
+                    FormButton {
+                      id: repeatButton
+                      visible: !root.editingEvent
+                      text: "Repeat"
+                      selected: root.repeatOpen || root.createRecurrence.freq !== "never"
+                      onClicked: {
+                        root.repeatOpen = !root.repeatOpen
+                        if (root.repeatOpen) Qt.callLater(function() {
+                          if (presetPicker.visible) {
+                            presetPicker.nextItemInFocusChain(true).forceActiveFocus()
+                            presetPicker.open()
+                          }
+                        })
+                      }
+                    }
+                    FormButton {
+                      text: "Location"
+                      selected: root.locationOpen || locationField.text !== ""
+                      onClicked: {
+                        root.locationOpen = !root.locationOpen
+                        if (root.locationOpen) locationField.forceActiveFocus()
+                      }
+                    }
+                    FormButton {
+                      text: "Meeting link"
+                      selected: root.meetingOpen || root.createMeetingUrl !== ""
+                      onClicked: {
+                        root.meetingOpen = !root.meetingOpen
+                        if (root.meetingOpen) meetingField.forceActiveFocus()
+                      }
+                    }
+                    FormButton {
+                      visible: !root.createAllDay && !root.createEndKey && (!root.timing || root.timing.endKey === root.firstKey)
+                      id: endDateButton
+                      text: "End date"
+                      onClicked: {
+                        root.createEndKey = root.createDateKey
+                        Qt.callLater(endDate.open)
+                      }
+                    }
+                  }
                   Row {
                     id: createActions
                     anchors.right: parent.right
+                    anchors.bottom: parent.bottom
                     spacing: Style.space(8)
-                    Button { text: root.saveFailed ? "Discard" : "Cancel"; onClicked: root.cancelCreatingEvent() }
-                    Button { text: root.saveFailed ? "Retry" : root.editingEvent ? "Save" : "Create"; selected: true; enabled: !root.saveBusy; onClicked: root.commitCreatingEvent() }
+                    Button {
+                      text: root.draftChanged ? "Discard draft" : "Cancel"
+                      focusable: true
+                      onClicked: root.cancelCreatingEvent()
+                    }
+                    Button {
+                      text: root.saveFailed ? "Retry" : root.editingEvent ? "Save changes" : "Create event"
+                      tooltipText: "Ctrl+Enter"
+                      selected: true
+                      focusable: true
+                      enabled: !root.writeBusy
+                      onClicked: root.commitCreatingEvent()
+                    }
                   }
                 }
               }
@@ -1854,9 +2000,13 @@ Panel {
         property string subject
         property string explanation
         property var commit: null
+        property bool localOnly: false
+        readonly property bool available: localOnly || (!!calendarService && !root.writeBusy)
 
-        function ask(label, name, details, callback) {
-          if (visible || root.writeBusy) return
+        function ask(label, name, details, callback, local) {
+          if (visible) return
+          localOnly = !!local
+          if (!available) return
           action = label
           subject = name
           explanation = details
@@ -1865,7 +2015,7 @@ Panel {
         }
 
         function accept() {
-          if (!opened || !commit || root.writeBusy || !calendarService) return
+          if (!opened || !commit || !available) return
           var run = commit
           commit = null
           close()
@@ -1888,7 +2038,7 @@ Panel {
               focusable: true
               bordered: true
               foreground: Commons.Color.urgent
-              enabled: !root.writeBusy && !!confirmation.commit
+              enabled: confirmation.available && !!confirmation.commit
               onClicked: confirmation.accept()
             }
           }
@@ -2007,7 +2157,17 @@ Panel {
 
       CalendarPopup {
         id: eventMenu
+        width: Math.min(Style.space(500), keyCatcher.width - Style.space(12))
         property bool copied: false
+        property string actionMode: ""
+        readonly property string room: Model.eventRoom(entry)
+        function showActions(mode) {
+          actionMode = mode
+          if (mode === "") editButton.forceActiveFocus()
+          else if (mode === "more") backButton.forceActiveFocus()
+          else if (instance) editInstance.forceActiveFocus()
+          else editSeries.forceActiveFocus()
+        }
         readonly property var entry: root.contextEvent
         readonly property bool series: root.eventIsRecurring(entry)
         readonly property bool editable: !!entry?.uid && !root.eventIsReadonly(entry) && entry.status !== "saving"
@@ -2060,7 +2220,7 @@ Panel {
               spacing: Style.space(6)
               PopupLabel { text: eventMenu.entry?.title || ""; font.bold: true; font.pixelSize: Style.font.heading }
               PopupLabel { text: root.eventWhen(eventMenu.entry) }
-              PopupLabel { text: eventMenu.entry?.location || ""; visible: text !== "" }
+              PopupLabel { text: eventMenu.room; visible: text !== "" }
               PopupLabel {
                 visible: eventMenu.editable && eventMenu.series && !eventMenu.instance
                 text: "Sync to identify this occurrence. Only series actions are available."
@@ -2073,13 +2233,30 @@ Panel {
             visible: false
             textFormat: TextEdit.PlainText
             text: [eventMenu.entry?.title, root.eventWhen(eventMenu.entry), root.eventCalendarName(eventMenu.entry),
-              eventMenu.entry?.location, eventMenu.meeting.url].filter(function(line, i, lines) {
+              eventMenu.room, eventMenu.room.includes(eventMenu.meeting.url) ? "" : eventMenu.meeting.url].filter(function(line, i, lines) {
                 return line && lines.indexOf(line) === i
               }).join("\n")
           }
           Flow {
             width: parent.width
             spacing: Style.space(6)
+            visible: eventMenu.actionMode === ""
+            Button {
+              visible: !!eventMenu.meeting.url
+              text: "Join " + Model.meetingProviderLabel(eventMenu.meeting.provider)
+              focusable: true
+              selected: true
+              onClicked: root.joinEvent(eventMenu.entry)
+            }
+            Button {
+              id: editButton
+              visible: eventMenu.editable
+              enabled: !root.writeBusy
+              text: eventMenu.series ? "Edit…" : "Edit"
+              focusable: true
+              selected: !eventMenu.meeting.url
+              onClicked: eventMenu.series ? eventMenu.showActions("edit") : eventMenu.edit("this")
+            }
             Button {
               id: copyButton
               text: eventMenu.copied ? "Copied" : "Copy details"
@@ -2088,43 +2265,54 @@ Panel {
               onClicked: { copyBuffer.selectAll(); copyBuffer.copy(); copyBuffer.deselect(); eventMenu.copied = true }
             }
             Button {
-              visible: !!eventMenu.meeting.url
-              text: "Join " + Model.meetingProviderLabel(eventMenu.meeting.provider)
+              visible: eventMenu.editable
+              enabled: !root.writeBusy
+              text: "More…"
               focusable: true
-              selected: true
-              onClicked: root.joinEvent(eventMenu.entry)
+              onClicked: eventMenu.showActions("more")
             }
             Button { text: agenda.visible ? "Back" : "Close"; focusable: true; onClicked: root.closeEventMenu() }
           }
           Flow {
             width: parent.width
-            visible: eventMenu.editable
-            enabled: !root.writeBusy
+            visible: eventMenu.editable && eventMenu.actionMode !== ""
             spacing: Style.space(6)
+            Keys.onEscapePressed: eventMenu.showActions("")
             Button {
-              visible: eventMenu.instance
-              text: eventMenu.series ? "Edit this event" : "Edit"
+              id: editInstance
+              visible: eventMenu.instance && eventMenu.actionMode === "edit"
+              enabled: !root.writeBusy
+              text: "This occurrence"
               focusable: true
+              bordered: true
               onClicked: eventMenu.edit("this")
             }
             Button {
-              visible: eventMenu.series
-              text: "Edit series"
+              id: editSeries
+              visible: eventMenu.actionMode === "edit"
+              enabled: !root.writeBusy
+              text: "Entire series"
               focusable: true
+              bordered: true
               onClicked: eventMenu.edit("all")
             }
             Button {
-              visible: eventMenu.instance
-              text: eventMenu.series ? "Delete this event" : "Delete event"
+              visible: eventMenu.instance && eventMenu.actionMode === "more"
+              enabled: !root.writeBusy
+              text: eventMenu.series ? "Delete this occurrence" : "Delete event"
               focusable: true
+              foreground: Commons.Color.urgent
               onClicked: root.requestEventRemoval(eventMenu.entry, "this")
             }
             Button {
-              visible: eventMenu.series
+              visible: eventMenu.series && eventMenu.actionMode === "more"
+              enabled: !root.writeBusy
               text: "Delete series"
               focusable: true
+              foreground: Commons.Color.urgent
               onClicked: root.requestEventRemoval(eventMenu.entry, "all")
             }
+            Button { id: backButton; text: "Back"; focusable: true; onClicked: eventMenu.showActions("") }
           }
         }
       }
@@ -2162,35 +2350,67 @@ Panel {
     wrapMode: Text.Wrap
   }
 
-  component WeekdayChip: Rectangle {
-    id: weekdayChip
-    property int day: 0
-    property bool selected: false
-    signal clicked()
+  component FieldLabel: Text {
+    color: Commons.Color.foreground
+    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+    font.pixelSize: Style.font.caption
+    font.bold: true
+  }
 
-    width: Style.space(28)
-    height: Style.space(28)
-    radius: width / 2
-    color: mouse.pressed ? Style.pressedFillFor(Commons.Color.foreground, Commons.Color.accent)
-      : selected ? Style.selectedFillFor(Commons.Color.foreground, Commons.Color.accent)
-      : mouse.containsMouse ? Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
-      : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent, Commons.Color.urgent)
+  component FormWarning: PopupLabel {
+    visible: text !== ""
+    color: Commons.Color.urgent
+    font.pixelSize: Style.font.bodySmall
+  }
 
-    Text {
-      anchors.centerIn: parent
-      text: root.weekdayLabel(weekdayChip.day).charAt(0)
-      color: weekdayChip.selected ? Style.selectedStateColor(Commons.Color.foreground, Commons.Color.accent) : Commons.Color.foreground
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-      font.pixelSize: Style.font.caption
-      font.bold: weekdayChip.selected
-    }
+  component FormButton: Button {
+    focusable: true
+    bordered: true
+    fontSize: Style.font.bodySmall
+    horizontalPadding: Style.space(10)
+  }
 
-    MouseArea {
-      id: mouse
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onClicked: weekdayChip.clicked()
+  component FormSwitch: ToggleSwitch {
+    required property string accessibleName
+    Accessible.name: accessibleName
+    Accessible.role: Accessible.CheckBox
+    Accessible.checked: checked
+    activeFocusOnTab: true
+    hasCursor: activeFocus
+    Keys.onSpacePressed: toggled()
+    Keys.onReturnPressed: toggled()
+    Keys.onEnterPressed: toggled()
+  }
+
+  // Keep the footer in the natural Tab order. When the form exceeds the
+  // viewport, pin its controls just inside the visible bottom edge.
+  component ActionFooter: Item {
+    id: footer
+    default property alias controls: bar.data
+    property real controlHeight: Style.spacing.controlHeight
+    width: parent.width
+    height: bar.height
+    z: 2
+    Rectangle {
+      id: bar
+      width: parent.width
+      height: footer.controlHeight + Style.space(10)
+      y: Math.min(0, calendarScroll.contentY + calendarScroll.height - height - Style.space(10)
+        - footer.y - footer.parent.mapToItem(contentWrap, 0, 0).y)
+      color: Qt.tint(root.surface, Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent))
+      Rectangle {
+        visible: bar.y < 0
+        anchors.top: parent.bottom
+        width: parent.width
+        height: Style.space(10)
+        color: bar.color
+      }
+      MouseArea { anchors.fill: parent; anchors.bottomMargin: -Style.space(10) }
+      Rectangle {
+        width: parent.width
+        height: 1
+        color: Util.alpha(Commons.Color.foreground, 0.16)
+      }
     }
   }
 
@@ -2199,32 +2419,48 @@ Panel {
     property string label: ""
     property string value: ""
     property bool showLabel: true
+    signal closed()
     signal changed(string value)
 
     spacing: Style.space(4)
-    width: Style.space(168)
+    width: Style.space(184)
+    activeFocusOnTab: true
+    Accessible.name: label + " " + value
+    Accessible.role: Accessible.Button
+    Keys.onReturnPressed: open()
+    Keys.onEnterPressed: open()
+    Keys.onSpacePressed: open()
+    function open() {
+      forceActiveFocus()
+      datePopup.open()
+    }
+    function step(days) {
+      cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + days)
+    }
+    function choose() {
+      changed(Model.keyForDate(cursor))
+      datePopup.close()
+    }
     property date cursor: Model.dateFromKey(datePicker.value, root.today)
 
-    Text {
+    FieldLabel {
       visible: datePicker.showLabel && datePicker.label !== ""
       text: datePicker.label
-      color: Commons.Color.foreground
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-      font.pixelSize: Style.font.caption
-      font.bold: true
     }
 
-    Rectangle {
+    BorderSurface {
       width: parent.width
-      height: Style.space(28)
+      height: Style.spacing.controlHeight
       radius: Style.cornerRadius
-      color: dateMouse.containsMouse || datePopup.visible ? Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent) : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent, Commons.Color.urgent)
+      borderSpec: Border.controlSpec(datePicker.activeFocus || datePopup.visible ? "focus"
+        : dateMouse.containsMouse ? "hover-cursor" : "normal", Commons.Color.foreground, Commons.Color.accent)
+      color: Style.controlFill(datePicker.activeFocus, dateMouse.containsMouse, Commons.Color.foreground, Commons.Color.accent)
 
       Text {
         anchors.fill: parent
         anchors.leftMargin: Style.space(8)
-        anchors.rightMargin: Style.space(8)
-        text: Qt.formatDate(Model.dateFromKey(datePicker.value, root.today), "ddd, MMM d")
+        anchors.rightMargin: Style.space(24)
+        text: Qt.formatDate(Model.dateFromKey(datePicker.value, root.today), "ddd, MMM d, yyyy")
         color: Commons.Color.foreground
         elide: Text.ElideRight
         verticalAlignment: Text.AlignVCenter
@@ -2232,12 +2468,20 @@ Panel {
         font.pixelSize: Style.font.bodySmall
       }
 
+      FieldLabel {
+        visible: datePicker.enabled
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.rightMargin: Style.space(8)
+        text: "󰅀"
+        font.pixelSize: Style.font.body
+      }
       MouseArea {
         id: dateMouse
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: datePopup.open()
+        onClicked: datePicker.open()
       }
     }
 
@@ -2246,10 +2490,19 @@ Panel {
       y: datePicker.height + Style.space(2)
       width: Style.space(240)
       padding: Style.space(8)
-      modal: false
+      focus: true
+      modal: true
       dim: false
+      margins: Style.space(4)
       closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-      onOpened: datePicker.cursor = Model.dateFromKey(datePicker.value, root.today)
+      onOpened: {
+        datePicker.cursor = Model.dateFromKey(datePicker.value, root.today)
+        contentItem.forceActiveFocus()
+      }
+      onClosed: {
+        if (datePicker.visible) datePicker.forceActiveFocus()
+        datePicker.closed()
+      }
 
       background: Rectangle {
         color: Commons.Color.popups.background
@@ -2259,6 +2512,20 @@ Panel {
       }
 
       contentItem: Column {
+        Keys.onLeftPressed: datePicker.step(-1)
+        Keys.onRightPressed: datePicker.step(1)
+        Keys.onUpPressed: datePicker.step(-7)
+        Keys.onDownPressed: datePicker.step(7)
+        Keys.onReturnPressed: datePicker.choose()
+        Keys.onEnterPressed: datePicker.choose()
+        Keys.onSpacePressed: datePicker.choose()
+        Keys.onPressed: function(event) {
+          if (event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown) {
+            var next = Model.stepMonth(datePicker.cursor.getFullYear(), datePicker.cursor.getMonth(), event.key === Qt.Key_PageUp ? -1 : 1)
+            datePicker.cursor = new Date(next.year, next.month, Math.min(datePicker.cursor.getDate(), Model.daysInMonth(next.year, next.month)))
+            event.accepted = true
+          }
+        }
         spacing: Style.space(6)
 
         Row {
@@ -2321,7 +2588,7 @@ Panel {
                 width: (datePopup.width - Style.space(16)) / 7
                 height: Style.space(24)
                 radius: Style.cornerRadius
-                color: modelData.key === datePicker.value ? Commons.Color.accent
+                color: modelData.key === Model.keyForDate(datePicker.cursor) ? Commons.Color.accent
                   : dayMouse.containsMouse ? Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
                   : "transparent"
                 border.width: modelData.today ? 1 : 0
@@ -2330,7 +2597,7 @@ Panel {
                 Text {
                   anchors.centerIn: parent
                   text: modelData.day
-                  color: modelData.key === datePicker.value ? Commons.Color.popups.background
+                  color: modelData.key === Model.keyForDate(datePicker.cursor) ? root.ink(Commons.Color.accent)
                     : modelData.inMonth ? Commons.Color.foreground : Util.alpha(Commons.Color.foreground, 0.55)
                   font.family: root.bar ? root.bar.fontFamily : Style.font.family
                   font.pixelSize: Style.font.caption
@@ -2356,229 +2623,138 @@ Panel {
 
   component TimePicker: Column {
     id: timePicker
-    property string label: ""
-    property string value: "09:00"
+    required property string label
+    required property string value
+    property bool allowMidnight: false
     signal changed(string value)
-
     spacing: Style.space(4)
-    readonly property var parsed: Model.parseTimeText(timePicker.value) || { hour: 9, minute: 0 }
-    readonly property int hours24: parsed.hour
-    readonly property int minutes: parsed.minute
-    readonly property bool use12h: root.timeFormat !== "24h"
-
-    function setTime(hour, minute) {
-      var h = ((hour % 24) + 24) % 24
-      var m = Math.max(0, Math.min(59, minute))
-      timePicker.changed(root.pad2(h) + ":" + root.pad2(m))
+    width: Style.space(130)
+    readonly property var parsed: Model.parseTimeText(value)
+    readonly property string display: !allowMidnight && parsed?.hour === 24 ? value : Model.clockInput(value, root.timeFormat)
+    readonly property bool editing: input.activeFocus
+    function adjust(delta) {
+      var minutes = parsed ? parsed.hour * 60 + parsed.minute : 0
+      changed(root.slotValueFromMinutes((minutes + delta + 1440) % 1440, false))
+      input.text = display
+      input.selectAll()
     }
-
-    Text {
-      text: timePicker.label
-      color: Commons.Color.foreground
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-      font.pixelSize: Style.font.caption
-      font.bold: true
-    }
-
-    Row {
-      spacing: Style.space(4)
-
-      TimeSpin {
-        display: timePicker.use12h ? String((timePicker.hours24 % 12) || 12) : root.pad2(timePicker.hours24)
-        choices: {
-          var list = []
-          if (timePicker.use12h) {
-            for (var h = 1; h <= 12; h++) list.push({ value: String(h), label: String(h) })
-          } else {
-            for (var h24 = 0; h24 <= 23; h24++) list.push({ value: String(h24), label: root.pad2(h24) })
-          }
-          return list
-        }
-        onAdjust: function(delta) { timePicker.setTime(timePicker.hours24 + delta, timePicker.minutes) }
-        onTyped: function(number) {
-          if (timePicker.use12h) {
-            var hour12 = Math.max(1, Math.min(12, number))
-            var pm = timePicker.hours24 >= 12
-            timePicker.setTime((hour12 % 12) + (pm ? 12 : 0), timePicker.minutes)
-          } else {
-            timePicker.setTime(Math.max(0, Math.min(23, number)), timePicker.minutes)
-          }
-        }
-        onPicked: function(choice) {
-          var number = parseInt(choice, 10)
-          if (timePicker.use12h) {
-            var pm = timePicker.hours24 >= 12
-            timePicker.setTime((number % 12) + (pm ? 12 : 0), timePicker.minutes)
-          } else {
-            timePicker.setTime(number, timePicker.minutes)
-          }
+    onDisplayChanged: if (!input.activeFocus) input.text = display
+    FieldLabel { text: timePicker.label }
+    TextField {
+      id: input
+      width: parent.width
+      height: Style.spacing.controlHeight
+      trailingPadding: pickerButton.width
+      Accessible.name: timePicker.label
+      Component.onCompleted: text = timePicker.display
+      onActiveFocusChanged: {
+        if (activeFocus) selectAll()
+        else text = timePicker.display
+      }
+      onTextEdited: {
+        var t = Model.parseTimeText(text)
+        timePicker.changed(t && (timePicker.allowMidnight || t.hour < 24)
+          ? root.slotValueFromMinutes(t.hour * 60 + t.minute, false) : text)
+      }
+      Keys.onUpPressed: event => timePicker.adjust(event.modifiers & Qt.ShiftModifier ? 1 : 15)
+      Keys.onDownPressed: event => {
+        if (event.modifiers & Qt.AltModifier) choices.open()
+        else timePicker.adjust(event.modifiers & Qt.ShiftModifier ? -1 : -15)
+      }
+      Keys.onReturnPressed: text = timePicker.display
+      Keys.onEnterPressed: text = timePicker.display
+      WheelHandler {
+        enabled: input.activeFocus
+        onWheel: function(event) {
+          if (event.angleDelta.y) timePicker.adjust(event.angleDelta.y > 0 ? 15 : -15)
+          event.accepted = true
         }
       }
-
-      Text {
+      Button {
+        id: pickerButton
+        anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        text: ":"
-        color: Commons.Color.foreground
-        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-        font.pixelSize: Style.font.body
-        font.bold: true
+        text: "󰅀"
+        tooltipText: "Choose time  ·  Alt+Down"
+        horizontalPadding: Style.space(8)
+        onClicked: choices.open()
       }
-
-      TimeSpin {
-        display: root.pad2(timePicker.minutes)
-        choices: {
-          var list = []
-          for (var m = 0; m < 60; m++) list.push({ value: String(m), label: root.pad2(m) })
-          return list
+      Popup {
+        id: choices
+        width: input.width
+        height: Style.spacing.controlHeight * 7
+        margins: Style.space(4)
+        padding: Style.space(3)
+        y: input.height + Style.space(2)
+        modal: true
+        dim: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onOpened: {
+          var t = timePicker.parsed
+          list.currentIndex = t ? Math.floor((t.hour % 24 * 60 + t.minute) / 30) : 0
+          list.positionViewAtIndex(list.currentIndex, ListView.Center)
+          list.forceActiveFocus()
         }
-        onAdjust: function(delta) {
-          var next = timePicker.minutes + delta
-          var hour = timePicker.hours24
-          if (next > 59) { next = 0; hour = (hour + 1) % 24 }
-          if (next < 0) { next = 59; hour = (hour + 23) % 24 }
-          timePicker.setTime(hour, next)
+        onClosed: if (input.visible) input.forceActiveFocus()
+        background: Rectangle {
+          color: root.surface
+          border.color: Commons.Color.accent
+          radius: Style.cornerRadius
         }
-        onTyped: function(number) { timePicker.setTime(timePicker.hours24, Math.max(0, Math.min(59, number))) }
-        onPicked: function(choice) { timePicker.setTime(timePicker.hours24, parseInt(choice, 10)) }
-      }
-
-      TimeSpin {
-        visible: timePicker.use12h
-        display: timePicker.hours24 >= 12 ? "PM" : "AM"
-        choices: [{ value: "AM", label: "AM" }, { value: "PM", label: "PM" }]
-        onAdjust: function() { timePicker.setTime((timePicker.hours24 + 12) % 24, timePicker.minutes) }
-        onTyped: function() {}
-        onPicked: function(choice) {
-          var pm = choice === "PM"
-          var hour = timePicker.hours24 % 12
-          timePicker.setTime(hour + (pm ? 12 : 0), timePicker.minutes)
+        contentItem: ListView {
+          id: list
+          clip: true
+          model: 48
+          keyNavigationWraps: true
+          function pick(index) {
+            timePicker.changed(root.slotValueFromMinutes(index * 30))
+            choices.close()
+          }
+          Keys.onReturnPressed: pick(currentIndex)
+          Keys.onEnterPressed: pick(currentIndex)
+          Keys.onSpacePressed: pick(currentIndex)
+          delegate: Button {
+            required property int index
+            width: ListView.view.width
+            text: Model.clockInput(root.slotValueFromMinutes(index * 30), root.timeFormat)
+            selected: ListView.isCurrentItem
+            onClicked: list.pick(index)
+          }
         }
       }
     }
   }
 
-  component TimeSpin: Rectangle {
-    id: spin
-    property string display: ""
-    property var choices: []
-    signal adjust(int delta)
-    signal typed(int number)
-    signal picked(string value)
-
-    width: Math.max(Style.space(32), spinLabel.implicitWidth + Style.space(12))
-    height: Style.space(28)
-    radius: Style.cornerRadius
-    color: spinMouse.containsMouse || spin.activeFocus ? Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent) : Style.normalFillFor(Commons.Color.foreground, Commons.Color.accent, Commons.Color.urgent)
-    border.width: spin.activeFocus ? 1 : 0
-    border.color: Commons.Color.accent
-    property string typeBuffer: ""
-
-    function currentChoiceIndex() {
-      var list = spin.choices || []
-      var current = String(spin.display)
-      for (var i = 0; i < list.length; i++) {
-        if (String(list[i].label) === current || String(list[i].value) === current) return i
-      }
-      return 0
+  component NumberField: TextField {
+    id: numberField
+    required property int number
+    required property int maximum
+    readonly property bool valid: /^[0-9]+$/.test(text) && Number(text) >= 1 && Number(text) <= maximum
+    signal changed(int n)
+    width: Style.space(68)
+    height: Style.spacing.controlHeight
+    horizontalAlignment: TextInput.AlignHCenter
+    inputMethodHints: Qt.ImhDigitsOnly
+    Accessible.name: maximum === 30 ? "Interval, 1 to 30" : "Occurrences, 1 to 730"
+    function reset() { text = String(number) }
+    function step(delta) {
+      changed(Math.min(maximum, Math.max(1, number + delta)))
+      reset()
+      selectAll()
     }
-
-    Text {
-      id: spinLabel
-      anchors.centerIn: parent
-      text: spin.display
-      color: Commons.Color.foreground
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-      font.pixelSize: Style.font.body
-      font.bold: true
-    }
-
-    MouseArea {
-      id: spinMouse
-      anchors.fill: parent
-      hoverEnabled: true
-      preventStealing: true
-      cursorShape: Qt.PointingHandCursor
-      onClicked: {
-        spin.forceActiveFocus()
-        spin.typeBuffer = ""
-        spinPopup.open()
-      }
-      onWheel: function(wheel) {
-        spin.adjust(wheel.angleDelta.y > 0 ? 1 : -1)
-        wheel.accepted = true
-      }
-    }
-
-    Keys.onPressed: function(event) {
-      if (event.key === Qt.Key_Up) { spin.adjust(1); event.accepted = true }
-      else if (event.key === Qt.Key_Down) { spin.adjust(-1); event.accepted = true }
-      else if (event.text >= "0" && event.text <= "9") {
-        spin.typeBuffer += event.text
-        spin.typed(parseInt(spin.typeBuffer, 10))
-        if (spin.typeBuffer.length >= 2) spin.typeBuffer = ""
-        event.accepted = true
-      } else if (event.key === Qt.Key_Escape) {
-        spinPopup.close()
-        event.accepted = true
-      }
-    }
-
-    Popup {
-      id: spinPopup
-      y: spin.height + Style.space(2)
-      width: Math.max(spin.width, Style.space(48))
-      implicitHeight: Math.min(spin.choices.length * Style.space(24), Style.space(24) * 8)
-      padding: Style.space(2)
-      closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-      onOpened: {
-        var index = spin.currentChoiceIndex()
-        Qt.callLater(function() { spinList.positionViewAtIndex(index, ListView.Center) })
-      }
-
-      background: Rectangle {
-        color: Commons.Color.popups.background
-        border.color: Commons.Color.accent
-        border.width: 1
-        radius: Style.cornerRadius
-      }
-
-      contentItem: ListView {
-        id: spinList
-        clip: true
-        model: spin.choices
-        boundsBehavior: Flickable.StopAtBounds
-        delegate: Rectangle {
-          required property var modelData
-          required property int index
-          width: spinList.width
-          height: Style.space(24)
-          color: String(modelData.label) === String(spin.display) || String(modelData.value) === String(spin.display)
-            ? Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
-            : (choiceMouse.containsMouse ? Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent) : "transparent")
-          Text {
-            anchors.centerIn: parent
-            text: modelData.label
-            color: Commons.Color.foreground
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.bodySmall
-          }
-          MouseArea {
-            id: choiceMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              spin.picked(String(modelData.value))
-              spinPopup.close()
-            }
-          }
-        }
-      }
-    }
+    Component.onCompleted: reset()
+    onNumberChanged: if (!activeFocus) reset()
+    onTextEdited: if (valid) changed(Number(text))
+    onActiveFocusChanged: if (activeFocus) selectAll()
+    Keys.onUpPressed: step(1)
+    Keys.onDownPressed: step(-1)
   }
 
   component SettingsPage: Rectangle {
     id: settingsPage
+    readonly property alias setupItem: setupForm
+    Keys.onEscapePressed: root.showingSetup ? root.cancelSetup() : root.requestCancelSettings()
     height: settingsColumn.implicitHeight + Style.space(20)
     radius: Style.cornerRadius
     color: Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
@@ -2593,20 +2769,10 @@ Panel {
       anchors.margins: Style.space(10)
       spacing: Style.space(10)
 
-      Row {
-        width: parent.width
-        spacing: Style.space(8)
-
-        Text {
-          width: Math.max(0, parent.width - closeSettingsButton.implicitWidth - parent.spacing)
-          text: "CalDav Calendar settings"
-          color: Commons.Color.foreground
-          font.family: root.bar ? root.bar.fontFamily : Style.font.family
-          font.pixelSize: Style.font.heading
-          font.bold: true
-          verticalAlignment: Text.AlignVCenter
-        }
-        Button { id: closeSettingsButton; text: "Close"; bordered: true; onClicked: root.cancelSettings() }
+      PopupLabel {
+        text: "Calendar settings"
+        font.pixelSize: Style.font.heading
+        font.bold: true
       }
 
       SettingsSection {
@@ -2632,12 +2798,21 @@ Panel {
           options: [{ value: "0", label: "Sunday" }, { value: "1", label: "Monday" }]
           onChanged: function(value) { root.draftWeekStartDay = value }
         }
-        SettingsChoiceRow {
-          label: "Week numbers"
-          hint: "ISO week numbers in month view."
-          value: root.draftShowWeekNumbers ? "on" : "off"
-          options: [{ value: "on", label: "Show" }, { value: "off", label: "Hide" }]
-          onChanged: function(value) { root.draftShowWeekNumbers = value === "on" }
+        Item {
+          width: parent.width
+          height: Style.spacing.controlHeight
+          SettingsHintLabel {
+            anchors.verticalCenter: parent.verticalCenter
+            text: "Week numbers"
+            hint: "ISO week numbers in month view."
+          }
+          FormSwitch {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            accessibleName: "Week numbers"
+            checked: root.draftShowWeekNumbers
+            onToggled: root.draftShowWeekNumbers = !root.draftShowWeekNumbers
+          }
         }
         SettingsDropdownRow {
           label: "Default calendar"
@@ -2646,7 +2821,7 @@ Panel {
           options: root.writableCalendarChoices()
           onChanged: function(value) { root.draftDefaultCalendarId = String(value || "") }
         }
-        SettingsChoiceRow {
+        SettingsDropdownRow {
           label: "Remind me"
           hint: "Desktop notification before timed events. Click a meeting toast to join."
           value: root.draftReminderMinutes
@@ -2661,9 +2836,17 @@ Panel {
         }
       }
 
-      SettingsSection {
-        title: "Visible hours"
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        FormWarning { text: root.settingsError }
+        Button {
+          text: root.hoursExpanded ? "▾  Visible hours" : "▸  Visible hours"
+          focusable: true
+          onClicked: root.hoursExpanded = !root.hoursExpanded
+        }
         SettingsRangeRow {
+          visible: root.hoursExpanded
           label: "Week"
           hint: "Hour range shown in week and work week views."
           startValue: String(root.draftCustomWeekStartHour)
@@ -2672,6 +2855,7 @@ Panel {
           onEndChanged: function(value) { root.draftCustomWeekEndHour = parseInt(value, 10) }
         }
         SettingsRangeRow {
+          visible: root.hoursExpanded
           label: "Day"
           hint: "Hour range shown in day view."
           startValue: String(root.draftCustomDayStartHour)
@@ -2684,6 +2868,11 @@ Panel {
       SettingsSection {
         title: "Calendars"
         statusText: calendarService && calendarService.pendingRemoveId ? "Removing…" : (calendarService && calendarService.removeError ? calendarService.removeError : (calendarService && calendarService.syncing ? "Syncing" : ""))
+        PopupLabel {
+          text: "Save to apply names and colors. Calendar actions take effect immediately."
+          font.pixelSize: Style.font.caption
+          color: root.secondaryText
+        }
         Repeater {
           model: calendarService ? calendarService.calendars : []
           SettingsCalendarRow {
@@ -2699,12 +2888,14 @@ Panel {
           spacing: Style.space(8)
 
           Button {
+            focusable: true
             text: "Add calendar"
             bordered: true
             onClicked: root.startSetup()
           }
 
           Button {
+            focusable: true
             readonly property int hiddenCount: calendarService ? calendarService.hiddenCalendarCount : 0
             visible: hiddenCount > 0
             text: hiddenCount === 1 ? "Show 1 hidden calendar" : "Show " + hiddenCount + " hidden calendars"
@@ -2730,9 +2921,9 @@ Panel {
           Flow {
             width: parent.width
             spacing: Style.space(6)
-            Button { text: "CalDAV"; bordered: true; selected: root.setupKind === "caldav"; onClicked: root.setupKind = "caldav" }
-            Button { text: "iCalendar"; bordered: true; selected: root.setupKind === "webcal"; onClicked: root.setupKind = "webcal" }
-            Button { text: "On this computer"; bordered: true; selected: root.setupKind === "local"; onClicked: root.setupKind = "local" }
+            Button { focusable: true; text: "CalDAV"; bordered: true; selected: root.setupKind === "caldav"; onClicked: root.setupKind = "caldav" }
+            Button { focusable: true; text: "iCalendar"; bordered: true; selected: root.setupKind === "webcal"; onClicked: root.setupKind = "webcal" }
+            Button { focusable: true; text: "On this computer"; bordered: true; selected: root.setupKind === "local"; onClicked: root.setupKind = "local" }
           }
           Text {
             width: parent.width
@@ -2791,48 +2982,38 @@ Panel {
           Row {
             spacing: Style.space(8)
             Button {
+              focusable: true
               text: root.setupKind === "local" ? "Create calendar" : (root.setupKind === "webcal" ? "Add subscription" : "Add CalDAV source")
               onClicked: root.commitSetup()
             }
-            Button { text: "Cancel"; bordered: true; onClicked: root.cancelSetup() }
+            Button { focusable: true; text: "Cancel"; bordered: true; onClicked: root.cancelSetup() }
           }
         }
       }
 
-      Text {
-        visible: root.settingsError !== ""
-        width: parent.width
-        text: root.settingsError
-        textFormat: Text.PlainText
-        color: Commons.Color.urgent
-        wrapMode: Text.WordWrap
-        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-        font.pixelSize: Style.font.bodySmall
-      }
-
-      Row {
-        width: parent.width
-        spacing: Style.space(8)
-        height: Math.max(restoreDefaultsLabel.implicitHeight, saveSettingsButton.implicitHeight)
-
-        Text {
-          id: restoreDefaultsLabel
-          anchors.verticalCenter: parent.verticalCenter
+      ActionFooter {
+        Button {
+          anchors.bottom: parent.bottom
           text: "Restore defaults"
-          color: restoreDefaultsMouse.containsMouse ? Commons.Color.accent : Commons.Color.foreground
-          font.family: root.bar ? root.bar.fontFamily : Style.font.family
-          font.pixelSize: Style.font.bodySmall
-          font.underline: true
-          MouseArea {
-            id: restoreDefaultsMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.restoreSettingsDefaults()
+          focusable: true
+          onClicked: root.restoreSettingsDefaults()
+        }
+        Row {
+          anchors.right: parent.right
+          anchors.bottom: parent.bottom
+          spacing: Style.space(8)
+          Button { text: "Cancel"; focusable: true; onClicked: root.requestCancelSettings() }
+          Button {
+            id: saveSettingsButton
+            text: "Save changes"
+            selected: enabled
+            opacity: enabled ? 1 : 0.5
+            enabled: root.settingsChanged && !root.settingsError
+            focusable: true
+            bordered: true
+            onClicked: root.saveSettings()
           }
         }
-        Item { width: Math.max(0, parent.width - restoreDefaultsLabel.implicitWidth - saveSettingsButton.implicitWidth - parent.spacing * 2); height: 1 }
-        Button { id: saveSettingsButton; anchors.verticalCenter: parent.verticalCenter; text: "Save"; selected: true; bordered: true; onClicked: root.saveSettings() }
       }
     }
   }
@@ -2903,8 +3084,15 @@ Panel {
       radius: width / 2
       anchors.verticalCenter: parent.verticalCenter
       color: settingsCalendarRow.currentColor || Commons.Color.accent
-      border.width: 2
-      border.color: Commons.Color.foreground
+      id: colorButton
+      activeFocusOnTab: true
+      Accessible.role: Accessible.Button
+      Accessible.name: settingsCalendarRow.currentName + " color"
+      Keys.onReturnPressed: colorPopup.open()
+      Keys.onEnterPressed: colorPopup.open()
+      Keys.onSpacePressed: colorPopup.open()
+      border.width: activeFocus ? 4 : 2
+      border.color: activeFocus ? Commons.Color.accent : Commons.Color.foreground
 
       MouseArea {
         anchors.fill: parent
@@ -2914,6 +3102,12 @@ Panel {
 
       Popup {
         id: colorPopup
+        focus: true
+        onOpened: {
+          contentItem.current = Math.max(0, root.calendarColorPalette.indexOf(settingsCalendarRow.currentColor))
+          contentItem.forceActiveFocus()
+        }
+        onClosed: colorButton.forceActiveFocus()
         y: parent.height + Style.space(4)
         padding: Style.space(6)
         modal: false
@@ -2925,7 +3119,14 @@ Panel {
           border.width: 1
           radius: Style.cornerRadius
         }
-        contentItem: Flow {
+        contentItem: Row {
+          property int current: 0
+          Keys.onLeftPressed: current = Math.max(0, current - 1)
+          Keys.onRightPressed: current = Math.min(root.calendarColorPalette.length - 1, current + 1)
+          Keys.onReturnPressed: {
+            root.setDraftCalendarColor(settingsCalendarRow.calendarId, root.calendarColorPalette[current])
+            colorPopup.close()
+          }
           spacing: Style.space(6)
           Repeater {
             model: root.calendarColorPalette
@@ -2935,8 +3136,9 @@ Panel {
               height: Style.space(16)
               radius: width / 2
               color: modelData
-              border.width: Model.colorsMatch(modelData, settingsCalendarRow.currentColor) ? 2 : 1
-              border.color: Model.colorsMatch(modelData, settingsCalendarRow.currentColor) ? Commons.Color.foreground : Util.alpha(Commons.Color.foreground, 0.35)
+              required property int index
+              border.width: index === parent.current ? 3 : 1
+              border.color: index === parent.current ? Commons.Color.foreground : Util.alpha(Commons.Color.foreground, 0.35)
               MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
@@ -2954,12 +3156,14 @@ Panel {
       width: Style.space(200)
       height: Style.spacing.controlHeight
       verticalPadding: Math.max(2, Math.round((Style.spacing.controlHeight - font.pixelSize) / 2) - 2)
-      text: settingsCalendarRow.currentName
+      text: root.draftCalendarNames[settingsCalendarRow.calendarId] ?? settingsCalendarRow.currentName
       placeholderText: "Calendar name"
-      onEditingFinished: root.setDraftCalendarName(settingsCalendarRow.calendarId, text)
+      onTextEdited: root.setDraftCalendarName(settingsCalendarRow.calendarId, text)
     }
     Text {
       id: sourceText
+      elide: Text.ElideRight
+      width: Math.min(implicitWidth, Math.max(0, parent.width - Style.space(230) - removeCalendarButton.width - parent.spacing * 4))
       anchors.verticalCenter: parent.verticalCenter
       text: settingsCalendarRow.sourceLabel
       textFormat: Text.PlainText
@@ -2968,10 +3172,11 @@ Panel {
       font.pixelSize: Style.font.caption
     }
     Item {
-      width: Math.max(Style.space(8), parent.width - Style.space(222) - sourceText.implicitWidth - (settingsCalendarRow.hasAction ? removeCalendarButton.implicitWidth : 0) - parent.spacing * (settingsCalendarRow.hasAction ? 4 : 3))
+      width: Math.max(Style.space(8), parent.width - Style.space(222) - sourceText.width - (settingsCalendarRow.hasAction ? removeCalendarButton.implicitWidth : 0) - parent.spacing * (settingsCalendarRow.hasAction ? 4 : 3))
       height: 1
     }
     Button {
+      focusable: true
       id: removeCalendarButton
       visible: settingsCalendarRow.hasAction
       enabled: !!calendarService && !root.writeBusy
@@ -3031,6 +3236,7 @@ Panel {
       Repeater {
         model: settingsChoiceRow.options
         Button {
+          focusable: true
           required property var modelData
           text: modelData.label
           selected: String(modelData.value) === settingsChoiceRow.value
@@ -3064,11 +3270,15 @@ Panel {
       width: Style.space(240)
       height: Style.spacing.controlHeight
       showLabel: false
+      id: choiceDropdown
       value: settingsDropdownRow.value
       options: settingsDropdownRow.options
       foreground: Commons.Color.foreground
       background: Commons.Color.popups.background
-      onChanged: function(value) { settingsDropdownRow.changed(value) }
+      onChanged: function(value) {
+        settingsDropdownRow.changed(value)
+        choiceDropdown.value = Qt.binding(function() { return settingsDropdownRow.value })
+      }
     }
   }
 
@@ -3099,11 +3309,15 @@ Panel {
         width: Style.space(140)
         height: Style.spacing.controlHeight
         showLabel: false
+        id: startDropdown
         value: settingsRangeRow.startValue
         options: root.hourChoices(false, root.draftTimeFormat)
         foreground: Commons.Color.foreground
         background: Commons.Color.popups.background
-        onChanged: function(value) { settingsRangeRow.startChanged(value) }
+        onChanged: function(value) {
+          settingsRangeRow.startChanged(value)
+          startDropdown.value = Qt.binding(function() { return settingsRangeRow.startValue })
+        }
       }
       Text {
         anchors.verticalCenter: parent.verticalCenter
@@ -3115,11 +3329,15 @@ Panel {
         width: Style.space(140)
         height: Style.spacing.controlHeight
         showLabel: false
+        id: endDropdown
         value: settingsRangeRow.endValue
         options: root.hourChoices(true, root.draftTimeFormat)
         foreground: Commons.Color.foreground
         background: Commons.Color.popups.background
-        onChanged: function(value) { settingsRangeRow.endChanged(value) }
+        onChanged: function(value) {
+          settingsRangeRow.endChanged(value)
+          endDropdown.value = Qt.binding(function() { return settingsRangeRow.endValue })
+        }
       }
     }
   }

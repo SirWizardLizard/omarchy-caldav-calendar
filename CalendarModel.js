@@ -66,6 +66,16 @@ function eventMeeting(event) {
   return meetingFromText([raw.location, raw.description, raw.conference].filter(Boolean).join('\n'))
 }
 
+// Only undo the precise location format written by apply_meeting.
+function eventRoom(event) {
+  var location = String(event && event.location || '')
+  var url = eventMeeting(event).url
+  if (!url) return location
+  if (location === url) return ''
+  var suffix = ' · ' + url
+  return location.endsWith(suffix) ? location.slice(0, -suffix.length) : location
+}
+
 function meetingProviderLabel(provider) {
   if (provider === 'zoom') return 'Zoom'
   if (provider === 'meet') return 'Google Meet'
@@ -320,10 +330,18 @@ function allDayEventsForDay(events, key) {
 }
 
 function nextDateKey(dayKey) {
+  return offsetDateKey(dayKey, 1)
+}
+
+function offsetDateKey(dayKey, days) {
   var date = dateFromKey(dayKey, null)
   if (!date) return ''
-  date.setDate(date.getDate() + 1)
+  date.setDate(date.getDate() + days)
   return keyForDate(date)
+}
+
+function daysBetween(from, to) {
+  return Math.round((dateFromKey(to) - dateFromKey(from)) / 86400000)
 }
 
 function layoutTimedEvents(events, dayKey, hourStart, hourEnd) {
@@ -765,24 +783,37 @@ function dateTimeIso(dayKey, timeText) {
     hour = 0
   }
   date.setHours(hour, minute, 0, 0)
+  if (date.getHours() !== hour || date.getMinutes() !== minute) return ''
   return date.toISOString()
 }
 
 function endDateTimeIso(dayKey, startTime, endTime) {
-  var startIso = dateTimeIso(dayKey, startTime)
-  var sameDayEnd = dateTimeIso(dayKey, endTime)
-  if (!startIso || !sameDayEnd) return ''
-  if (Date.parse(sameDayEnd) > Date.parse(startIso)) return sameDayEnd
-  if (String(startTime) === String(endTime)) return ''
-  return dateTimeIso(nextDateKey(dayKey), endTime)
+  var start = parseTimeText(startTime)
+  var end = parseTimeText(endTime)
+  if (!start || !end || !dateTimeIso(dayKey, startTime)) return ''
+  var delta = (end.hour - start.hour) * 60 + end.minute - start.minute
+  if (!delta) return ''
+  return dateTimeIso(delta < 0 ? nextDateKey(dayKey) : dayKey, endTime)
 }
 
-function eventTiming(dayKey, startTime, endTime) {
-  var start = dateTimeIso(dayKey, startTime)
-  var end = endDateTimeIso(dayKey, startTime, endTime)
-  if (!start || !end) return null
+function clockInput(value, format) {
+  var t = parseTimeText(value)
+  if (!t) return value
+  var hour = t.hour % 24
+  if (format === '24h') return pad2(hour) + ':' + pad2(t.minute)
+  return (hour % 12 || 12) + ':' + pad2(t.minute) + (hour < 12 ? ' AM' : ' PM')
+}
+
+function timingFromInstants(start, end) {
+  if (!(Date.parse(end) > Date.parse(start))) return null
   return { start: start, end: end, endKey: localDateKeyFromIso(end),
     minutes: Math.round((Date.parse(end) - Date.parse(start)) / 60000) }
+}
+
+function eventTiming(dayKey, startTime, endTime, endKey) {
+  var start = dateTimeIso(dayKey, startTime)
+  var end = endKey ? dateTimeIso(endKey, endTime) : endDateTimeIso(dayKey, startTime, endTime)
+  return timingFromInstants(start, end)
 }
 
 function durationLabel(minutes) {
@@ -950,19 +981,54 @@ function yearlyOccurrenceOptions(dayKey) {
   return options
 }
 
-function nextOccurrenceDate(dayKey, rec) {
-  var date = dateFromKey(dayKey, new Date())
+// Find the series anchor first, then advance by recurrence periods. Jumping
+// months/years keeps a fifth weekday or a leap-day preview inexpensive.
+function recurrencePreview(dayKey, rec) {
   var rule = copyRecurrence(rec)
-  if (!rule.freq || rule.freq === 'never') return keyForDate(date)
-  if (rule.freq === 'weekly' || rule.freq === 'weekday' || rule.weekdaysOnly) {
-    var days = (rule.freq === 'weekday' || rule.weekdaysOnly) ? [false, true, true, true, true, true, false] : rule.weekdays
-    if (!days.some(Boolean)) return keyForDate(date)
-    for (var i = 0; i < 7; i++) {
-      if (days[date.getDay()]) return keyForDate(date)
-      date.setDate(date.getDate() + 1)
+  if (rule.freq === 'never') return { first: dayKey, dates: [] }
+  if (rule.weekdaysOnly) rule.weekdays = [false, true, true, true, true, true, false]
+  var cursor = dateFromKey(dayKey)
+  var dates = []
+  var limit = rule.end === 'count' ? Math.min(3, rule.count) : 3
+  var first = ''
+  var yearly = rule.freq === 'yearly'
+  var monthly = rule.freq === 'monthly'
+  if (monthly || yearly) cursor = new Date(cursor.getFullYear(), yearly ? rule.month - 1 : cursor.getMonth(), 1)
+  // A bounded search also handles impossible rules such as February 30.
+  for (var i = 0; i < 4800 && dates.length < limit; i++) {
+    var candidate = new Date(cursor.getTime())
+    if (monthly || yearly) {
+      if ((yearly ? rule.yearlyMode : rule.monthlyMode) === 'byday') {
+        if (rule.bysetpos === -1) {
+          candidate.setMonth(candidate.getMonth() + 1, 0)
+          candidate.setDate(candidate.getDate() - (candidate.getDay() - rule.weekday + 7) % 7)
+        } else {
+          candidate.setDate(1 + (rule.weekday - cursor.getDay() + 7) % 7 + 7 * (rule.bysetpos - 1))
+        }
+      } else candidate.setDate(rule.monthDay)
+      if (yearly && rule.yearlyMode !== 'byday' && rule.monthDay > daysInMonth(2000, rule.month - 1)) break
+    }
+    var key = keyForDate(candidate)
+    var valid = monthly || yearly ? cursor.getMonth() === candidate.getMonth()
+      : rule.freq === 'daily' || rule.weekdays[cursor.getDay()]
+    if (valid && key >= dayKey) {
+      if (!first) first = key
+      if (rule.end === 'until' && key > rule.until) break
+      dates.push(key)
+    }
+    var step = first ? rule.interval : 1
+    if (monthly || yearly) cursor.setMonth(cursor.getMonth() + (yearly ? 12 : 1) * step)
+    else if (rule.freq === 'daily') cursor.setDate(cursor.getDate() + step)
+    else {
+      // RFC 5545 defaults to Monday when WKST is absent.
+      cursor.setDate(cursor.getDate() + (cursor.getDay() === 0 ? 1 + 7 * (step - 1) : 1))
     }
   }
-  return keyForDate(date)
+  return { first: first, dates: dates }
+}
+
+function nextOccurrenceDate(dayKey, rec) {
+  return recurrencePreview(dayKey, rec).first
 }
 
 function matchesRecurrenceDate(rec, date, seriesStart) {
@@ -977,8 +1043,8 @@ function matchesRecurrenceDate(rec, date, seriesStart) {
   if (rule.freq === 'weekly' || rule.freq === 'weekday' || rule.weekdaysOnly) {
     var days = (rule.freq === 'weekday' || rule.weekdaysOnly) ? [false, true, true, true, true, true, false] : rule.weekdays
     if (!days[day.getDay()]) return false
-    var startWeek = startOfWeek(startDay, 0)
-    var thisWeek = startOfWeek(day, 0)
+    var startWeek = startOfWeek(startDay, 1)
+    var thisWeek = startOfWeek(day, 1)
     return Math.round((thisWeek - startWeek) / (7 * dayMs)) % rule.interval === 0
   }
   if (rule.freq === 'monthly') {
@@ -1028,7 +1094,7 @@ function expandRecurringEvent(baseEvent, rrule, rangeStart, rangeEnd) {
         var event = {}
         Object.keys(baseEvent).forEach(function(key) { event[key] = baseEvent[key] })
         event.start = baseEvent.allDay ? keyForDate(occStart) : occStart.toISOString()
-        event.end = baseEvent.allDay ? nextDateKey(keyForDate(occStart)) : occEnd.toISOString()
+        event.end = baseEvent.allDay ? offsetDateKey(event.start, Math.max(1, Math.round(duration / 86400000))) : occEnd.toISOString()
         event.recurring = true
         event.rid = event.start
         event.id = String(baseEvent.id || baseEvent.uid || 'event') + ':' + keyForDate(occStart)
@@ -1159,6 +1225,12 @@ function summarizeRecurrence(rec, startKey) {
 }
 
 if (typeof module !== 'undefined') module.exports = {
+  eventRoom,
+  clockInput,
+  timingFromInstants,
+  daysBetween,
+  offsetDateKey,
+  recurrencePreview,
   calendarChoiceLabel,
   calendarDisplayColor,
   calendarDisplayName,
