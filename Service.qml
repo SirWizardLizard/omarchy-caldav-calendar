@@ -32,9 +32,10 @@ Item {
   property string pendingCreateId: ""
   property var pendingUpdateOriginal: null
   readonly property bool savingEvent: pendingCreateId !== "" || pendingUpdateOriginal !== null
+  readonly property bool removing: pendingDelete !== null || pendingRemoveId !== ""
   property var pendingUpdateEvents: []
   property string pendingUpdateScope: ""
-  property var pendingDeleteEvents: []
+  property var pendingDelete: null
   property var suppressedDeletes: []
   property string pendingRemoveId: ""
   property string removeError: ""
@@ -49,6 +50,7 @@ Item {
   readonly property int maxHelperErrorBytes: 64 * 1024
 
   signal refreshed()
+  signal calendarRemoved(string calendarId)
   signal eventCreated(var event)
   signal eventSaved(bool ok, string message)
   signal setupFinished(bool ok, string message)
@@ -194,43 +196,27 @@ Item {
     return out.slice(0, 200)
   }
 
-  function eventSuppressed(event) {
-    if (!event) return false
-    for (var i = 0; i < (suppressedDeletes || []).length; i++) {
-      var s = suppressedDeletes[i]
-      if (!s) continue
-      if (s.scope === "all") {
-        if (event.uid === s.uid && event.calendarId === s.calendarId) return true
-      } else if (event.id === s.id || (event.uid === s.uid && event.calendarId === s.calendarId && (event.rid === s.rid || event.start === s.start))) {
-        return true
-      }
-    }
-    return false
+  function matchesDeletion(event, target) {
+    if (!event || event.calendarId !== target.calendarId || event.uid !== target.uid) return false
+    if (target.scope === "all") return true
+    if (target.scope === "this") return event.rid === target.rid
+    return event.id === target.id
   }
 
   function applyCache(payload, fromLive) {
     var incoming = (payload.calendars || []).slice(0, 200)
     var events = (payload.events || []).slice(0, 8000)
-    if (!pendingRemoveId) {
-      root.cachedCalendars = fromLive ? incoming : root.unionCalendars(root.cachedCalendars, incoming)
-    } else {
-      events = events.filter(function(event) { return event && event.calendarId !== pendingRemoveId })
-    }
+    if (pendingRemoveId) return
+    root.cachedCalendars = fromLive ? incoming : root.unionCalendars(root.cachedCalendars, incoming)
     if ((suppressedDeletes || []).length) {
       var raw = events
-      events = events.filter(function(event) { return !root.eventSuppressed(event) })
+      events = raw.filter(function(event) {
+        return !root.suppressedDeletes.some(function(target) { return root.matchesDeletion(event, target) })
+      })
       if (fromLive) {
-        var still = []
-        for (var i = 0; i < suppressedDeletes.length; i++) {
-          var s = suppressedDeletes[i]
-          var seen = false
-          for (var j = 0; j < raw.length; j++) {
-            if (s.scope === "all" && raw[j] && raw[j].uid === s.uid && raw[j].calendarId === s.calendarId) seen = true
-            else if (s.scope !== "all" && raw[j] && (raw[j].id === s.id || (raw[j].uid === s.uid && raw[j].calendarId === s.calendarId && (raw[j].rid === s.rid || raw[j].start === s.start)))) seen = true
-          }
-          if (seen) still.push(s)
-        }
-        suppressedDeletes = still
+        suppressedDeletes = suppressedDeletes.filter(function(target) {
+          return raw.some(function(event) { return root.matchesDeletion(event, target) })
+        })
       }
     }
     root.cachedEvents = events
@@ -261,11 +247,11 @@ Item {
   }
 
   function mutationBusy() {
-    return createProc.running || deleteProc.running || updateProc.running || removeProc.running
+    return createProc.running || updateProc.running || removing
   }
 
   function startLiveSync(ifChanged) {
-    if (removeProc.running) return
+    if (removing) return
     if (snapshotProc.running) {
       pendingSnapshot = { start: activeStart, end: activeEnd, provider: provider, ifChanged: ifChanged === true }
       discardInFlightSnapshot()
@@ -344,18 +330,25 @@ Item {
   function finishUpdate(text, exitCode) {
     var payload = Model.parseOperationResponse(text)
     if (exitCode === 0 && payload.ok) {
-      if (payload.event && root.pendingUpdateScope === "all") root.applySeriesFields(payload.event)
-      else if (payload.event) root.mergeEvent(payload.event)
-      if (root.pendingUpdateOriginal && payload.event && root.pendingUpdateOriginal.calendarId && payload.event.calendarId && root.pendingUpdateOriginal.calendarId !== payload.event.calendarId) {
-        root.removeEventsByUid(root.pendingUpdateOriginal.uid, root.pendingUpdateOriginal.calendarId)
+      var original = root.pendingUpdateOriginal
+      var moved = original && payload.event && payload.event.calendarId && original.calendarId !== payload.event.calendarId
+      if (moved && root.pendingUpdateScope === "all") {
+        root.removeEventsByUid(original.uid, original.calendarId)
+        root.mergeEvents(payload.events.length ? payload.events : [payload.event])
+      } else if (moved) {
+        root.replaceEvent(original.id, payload.event)
+      } else if (payload.event && root.pendingUpdateScope === "all") {
+        root.applySeriesFields(payload.event)
+      } else if (payload.event) {
+        root.mergeEvent(payload.event)
       }
       root.status = "ready"
       root.errorMessage = ""
       root.eventSaved(true, "")
-      if (root.pendingUpdateOriginal && payload.event && root.pendingUpdateOriginal.calendarId !== payload.event.calendarId) root.readCache()
+      if (moved) root.readCache()
       else if (root.activeStart && root.activeEnd) root.startLiveSync(true)
     } else {
-      for (var i = 0; i < (root.pendingUpdateEvents || []).length; i++) root.mergeEvent(root.pendingUpdateEvents[i])
+      root.mergeEvents(root.pendingUpdateEvents)
       root.status = "error"
       root.errorMessage = root.failMessage(payload, "Calendar helper failed")
       root.eventSaved(false, root.errorMessage)
@@ -420,7 +413,7 @@ Item {
 
   function defaultWritableCalendarId() {
     for (var i = 0; i < calendars.length; i++) {
-      if (calendars[i] && calendars[i].readonly !== true) return calendars[i].id
+      if (calendars[i] && !Model.readOnlyCalendar(calendars[i])) return calendars[i].id
     }
     return ""
   }
@@ -434,7 +427,7 @@ Item {
 
   function calendarIsReadonly(calendarId) {
     var calendar = calendarById(calendarId)
-    return !!(calendar && calendar.readonly === true)
+    return Model.readOnlyCalendar(calendar)
   }
 
   function rejectReadonlyMutation() {
@@ -552,16 +545,6 @@ Item {
     showActiveRange()
   }
 
-  function removeEvent(eventId) {
-    var next = []
-    var source = cachedEvents.length ? cachedEvents : events
-    for (var i = 0; i < source.length; i++) {
-      if (!source[i] || source[i].id !== eventId) next.push(source[i])
-    }
-    cachedEvents = Model.normalizeEvents(next)
-    showActiveRange()
-  }
-
   function removePendingCreates(prefix) {
     if (!prefix) return
     cachedEvents = Model.normalizeEvents((cachedEvents.length ? cachedEvents : events).filter(function(event) {
@@ -590,36 +573,34 @@ Item {
   }
 
   function deleteEvent(event, scope) {
-    if (savingEvent || !event || event.status === "saving" || !event.uid || String(event.id || "").indexOf("omarchy-calendar-pending-") === 0) return
+    if (savingEvent || removing || !event || event.status === "saving" || !event.uid || String(event.id || "").indexOf("omarchy-calendar-pending-") === 0) return
     if (calendarIsReadonly(event.calendarId) || event.provider === "webcal") {
       rejectReadonlyMutation()
       return
     }
-    var deleteScope = String(scope || (event.rid || event.recurring ? "this" : "all"))
+    var deleteScope = Model.eventScope(event, scope)
+    if (!deleteScope) {
+      status = "error"
+      errorMessage = "Sync and select the event again before deleting it."
+      return
+    }
     provider = "evolution-data-server"
     errorMessage = ""
     discardInFlightSnapshot()
-    var suppress = (suppressedDeletes || []).slice()
-    suppress.push({ id: event.id, uid: event.uid, rid: event.rid || "", start: event.start || "", calendarId: event.calendarId, scope: deleteScope })
-    suppressedDeletes = suppress
+    var target = { id: event.id, uid: event.uid, rid: event.rid || "", calendarId: event.calendarId, scope: deleteScope }
     var source = cachedEvents.length ? cachedEvents : events
-    pendingDeleteEvents = []
-    for (var d = 0; d < source.length; d++) {
-      if (!source[d]) continue
-      if (deleteScope === "all" && source[d].uid === event.uid && source[d].calendarId === event.calendarId) pendingDeleteEvents.push(copyEvent(source[d]))
-      else if (deleteScope !== "all" && source[d].id === event.id) pendingDeleteEvents.push(copyEvent(source[d]))
+    var removed = []
+    var kept = []
+    for (var i = 0; i < source.length; i++) {
+      var item = source[i]
+      if (matchesDeletion(item, target)) removed.push(copyEvent(item))
+      else kept.push(item)
     }
-    if (deleteScope === "all") {
-      var kept = []
-      for (var i = 0; i < source.length; i++) {
-        if (!source[i] || source[i].uid !== event.uid || source[i].calendarId !== event.calendarId) kept.push(source[i])
-      }
-      cachedEvents = Model.normalizeEvents(kept)
-      showActiveRange()
-    } else {
-      removeEvent(event.id)
-    }
-    if (deleteProc.running) deleteProc.running = false
+    // Process.running becomes true asynchronously. Lock before notifying the UI.
+    pendingDelete = { target: target, events: removed }
+    suppressedDeletes = suppressedDeletes.concat([target])
+    cachedEvents = kept
+    showActiveRange()
     deleteProc.command = [
       helperPath(), "delete-event",
       "--provider", provider,
@@ -633,6 +614,7 @@ Item {
 
   function createEvent(calendarId, title, startIso, endIso, location, description, repeat, allDay, meetingUrl, meetingKind, requestId, previousCalendars) {
     if (savingEvent) return
+    if (removing) { eventSaved(false, "Wait for removal to finish."); return }
     var targetId = String(calendarId || defaultWritableCalendarId())
     if (!targetId || calendarIsReadonly(targetId)) {
       rejectReadonlyMutation()
@@ -673,6 +655,7 @@ Item {
 
   function updateEvent(event, title, startIso, endIso, location, description, scope, allDay, calendarId, meetingUrl, meetingKind, requestId, previousCalendars) {
     if (savingEvent) return
+    if (removing) { eventSaved(false, "Wait for removal to finish."); return }
     if (!event || event.status === "saving" || !event.uid || String(event.id || "").indexOf("omarchy-calendar-pending-") === 0) {
       root.eventSaved(false, "Could not save the event.")
       return
@@ -682,7 +665,11 @@ Item {
       rejectReadonlyMutation()
       return
     }
-    var editScope = String(scope || (event.rid || event.recurring ? "this" : "all"))
+    var editScope = Model.eventScope(event, scope)
+    if (!editScope) {
+      root.eventSaved(false, "Sync and select the event again before saving it.")
+      return
+    }
     provider = "evolution-data-server"
     status = "saving"
     errorMessage = ""
@@ -729,7 +716,7 @@ Item {
     var nextCalendars = []
     for (var i = 0; i < cachedCalendars.length; i++) {
       var calendar = cachedCalendars[i]
-        nextCalendars.push({
+      nextCalendars.push({
         id: calendar.id,
         name: names[calendar.id] || calendar.name,
         color: colors[calendar.id] || calendar.color,
@@ -742,23 +729,10 @@ Item {
     var nextEvents = []
     for (var j = 0; j < cachedEvents.length; j++) {
       var event = cachedEvents[j]
-      nextEvents.push({
-        id: event.id,
-        uid: event.uid,
-        rid: event.rid,
-        calendarId: event.calendarId,
-        calendarName: names[event.calendarId] || event.calendarName,
-        calendarColor: colors[event.calendarId] || event.calendarColor,
-        title: event.title,
-        location: event.location,
-        description: event.description,
-        start: event.start,
-        end: event.end,
-        allDay: event.allDay,
-        status: event.status,
-        provider: event.provider,
-        source: event.source
-      })
+      var copy = copyEvent(event)
+      copy.calendarName = names[event.calendarId] || event.calendarName
+      copy.calendarColor = colors[event.calendarId] || event.calendarColor
+      nextEvents.push(copy)
     }
     cachedCalendars = nextCalendars
     cachedEvents = nextEvents
@@ -767,7 +741,7 @@ Item {
 
   function removeCalendar(calendarId) {
     var id = String(calendarId || "")
-    if (!id || removeProc.running || pendingRemoveId) return
+    if (!id || removing || savingEvent) return
     pendingRemoveId = id
     removeError = ""
     discardInFlightSnapshot()
@@ -776,7 +750,7 @@ Item {
   }
 
   function restoreHiddenCalendars() {
-    if (restoreHiddenProc.running || removeProc.running) return
+    if (restoreHiddenProc.running || removing) return
     removeError = ""
     discardInFlightSnapshot()
     restoreHiddenProc.command = [helperPath(), "restore-hidden-calendars", "--provider", provider]
@@ -970,16 +944,16 @@ Item {
     stdout: StdioCollector { id: deleteOut; waitForEnd: true }
     stderr: StdioCollector { id: deleteErr; waitForEnd: true }
     onExited: function(exitCode) {
-      if (exitCode !== 0) {
-        var payload = Model.parseOperationResponse(root.helperText(deleteOut.text, deleteErr.text))
-        for (var i = 0; i < (root.pendingDeleteEvents || []).length; i++) root.mergeEvent(root.pendingDeleteEvents[i])
-        root.pendingDeleteEvents = []
-        root.suppressedDeletes = []
+      var payload = Model.parseOperationResponse(root.helperText(deleteOut.text, deleteErr.text))
+      if (exitCode !== 0 || !payload.ok) {
+        root.suppressedDeletes = root.suppressedDeletes.filter(function(item) { return item !== root.pendingDelete.target })
+        root.mergeEvents(root.pendingDelete.events)
+        root.pendingDelete = null
         root.errorMessage = root.failMessage(payload, "Could not delete event.")
         root.status = "error"
         return
       }
-      root.pendingDeleteEvents = []
+      root.pendingDelete = null
       if (root.activeStart && root.activeEnd) root.startLiveSync(true)
     }
   }
@@ -1002,17 +976,18 @@ Item {
     stdout: StdioCollector { id: removeOut; waitForEnd: true }
     stderr: StdioCollector { id: removeErr; waitForEnd: true }
     onExited: function(exitCode) {
-      if (exitCode === 0) {
+      var payload = Model.parseOperationResponse(root.helperText(removeOut.text, removeErr.text))
+      if (exitCode === 0 && payload.ok) {
         var id = root.pendingRemoveId
         root.cachedCalendars = root.cachedCalendars.filter(function(calendar) { return calendar && calendar.id !== id })
         root.cachedEvents = root.cachedEvents.filter(function(event) { return event && event.calendarId !== id })
         root.showActiveRange()
         root.pendingRemoveId = ""
         root.removeError = ""
+        root.calendarRemoved(id)
         root.readCache()
         return
       }
-      var payload = Model.parseOperationResponse(root.helperText(removeOut.text, removeErr.text))
       root.removeError = root.failMessage(payload, "Could not remove calendar.")
       root.pendingRemoveId = ""
       root.status = "error"

@@ -467,6 +467,8 @@ class Stamp:
   def set_month(self, value): pass
   def set_day(self, value): pass
 class Existing:
+  rule = ""
+  def as_ical_string(self): return "BEGIN:VEVENT\n" + self.rule + "\nEND:VEVENT"
   def __init__(self): self.recurrence_id = None
   def get_dtstart(self): return Value()
   def get_dtend(self): return Value()
@@ -481,7 +483,9 @@ class Client:
   def is_readonly(self): return False
   def get_object_sync(self, uid, rid, cancel): self.get_rids.append(rid); return True, Existing()
   def modify_object_sync(self, existing, scope, flags, cancel): self.mods.append(scope); return True
+  def remove_object_sync(self, uid, rid, scope, flags, cancel): self.mods.append((uid, rid, scope)); return True
 class Source:
+  def get_uid(self): return "cal"
   def get_display_name(self): return "Calendar"
 class Component:
   @staticmethod
@@ -530,6 +534,31 @@ mod.component_event = lambda component, calendar, loaded, client: {"id": "cal:ui
 merged = []
 mod.merge_cache_event = lambda event, series=False: merged.append((dict(event), series))
 start = datetime(2026, 8, 1, 10, tzinfo=UTC); end = start + timedelta(hours=1)
+def reject_occurrence(action):
+  try:
+    action()
+  except ValueError as error:
+    assert "occurrence" in str(error), str(error)
+  else:
+    raise AssertionError("Missing occurrence ID accepted")
+reject_occurrence(lambda: mod.eds_delete_event("cal", "uid", "", "this"))
+reject_occurrence(lambda: mod.eds_update_event("cal", "uid", "", "One", start, end, False, "", "", "this", "other"))
+assert not clients
+for Existing.rule in ("RRULE:FREQ=DAILY", "RDATE;VALUE=DATE:20260802", "RECURRENCE-ID:20260801T100000Z"):
+  reject_occurrence(lambda: mod.eds_delete_event("cal", "uid", "", "single"))
+  reject_occurrence(lambda: mod.eds_update_event("cal", "uid", "", "One", start, end, False, "", "", "single", "other"))
+  reject_occurrence(lambda: mod.eds_update_event("cal", "uid", "", "One", start, end, False, "", ""))
+assert not any(client.mods for client in clients)
+saved_mutate_cache = mod.mutate_cache
+mod.mutate_cache = lambda action: None
+mod.eds_delete_event("cal", "uid", "20260801T100000Z", "this")
+assert clients[-1].mods == [("uid", "20260801T100000Z", "this")]
+mod.eds_delete_event("cal", "uid", "20260801T100000Z", "all")
+assert clients[-1].mods == [("uid", None, "all")]
+Existing.rule = ""
+mod.eds_delete_event("cal", "uid", "", "single")
+assert clients[-1].get_rids == [None] and clients[-1].mods == [("uid", None, "all")]
+mod.mutate_cache = saved_mutate_cache
 mod.eds_update_event("cal", "uid", "20260801T100000Z", "One", start, end, False, "", "", "this", "cal")
 assert clients[-1].get_rids == ["20260801T100000Z"] and clients[-1].mods == ["this"]
 assert merged[-1][0]["rid"] == "20260801T100000Z" and merged[-1][1] is False

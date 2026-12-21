@@ -118,7 +118,7 @@ deferred = body.find("Qt.callLater(function()")
 dispatched = body.find("service.createEvent(")
 if closed < 0 or deferred < 0 or dispatched < 0 or not closed < deferred < dispatched:
     raise SystemExit("not ok - create dialog must close before deferred event creation")
-if "savePending = true" not in body[:closed] or "if (!creatingEvent || saveBusy) return" not in body:
+if "savePending = true" not in body[:closed] or "if (!creatingEvent || writeBusy) return" not in body:
     raise SystemExit("not ok - duplicate submission during deferred dispatch")
 for process in ("createProc", "updateProc"):
     if f"{process}.running = false" in service:
@@ -143,7 +143,7 @@ for function in ("createEvent", "updateEvent", "deleteEvent"):
         raise SystemExit(f"not ok - {function} does not reject read-only calendars")
 if "function eventIsReadonly(event)" not in panel or "root.eventIsRecurring(event) || root.eventIsReadonly(event)" not in panel:
     raise SystemExit("not ok - read-only events still open the editor directly")
-if panel.count("visible: !root.eventIsReadonly(root.contextEvent)") < 2:
+if "visible: eventMenu.editable" not in panel or "!root.eventIsReadonly(entry)" not in panel:
     raise SystemExit("not ok - read-only event edit/remove actions are still visible")
 print("ok - read-only subscriptions expose no calendar mutations")
 PY

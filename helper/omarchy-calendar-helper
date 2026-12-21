@@ -1009,9 +1009,28 @@ def recurrence_id_time(modules: EdsModules, rid: str, template, client=None):
     return stamp
 
 
+def event_scope(scope: str, rid: str) -> str:
+    scope = scope or ("this" if rid else "single")
+    if scope not in ("single", "this", "all") or (scope == "single" and rid):
+        raise ValueError("Invalid event scope.")
+    if scope == "this" and not rid.strip():
+        raise ValueError("Missing occurrence ID. Sync before changing this occurrence.")
+    return scope
+
+
+def require_single_event(component) -> None:
+    # Check the stored object too, as older snapshots can lack the recurring flag.
+    ical = component.as_ical_string()
+    if not ical:
+        raise ValueError("Could not verify whether this event repeats. Sync and try again.")
+    if re.search(r"^(?:RRULE|RDATE|RECURRENCE-ID)[:;]", ical, re.MULTILINE | re.IGNORECASE):
+        raise ValueError("This event repeats. Sync and choose an occurrence or the entire series.")
+
+
 def eds_update_event(calendar_id: str, uid: str, rid: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, scope: str = "", to_calendar_id: str = "", request_id: str = "", retry: bool = False) -> dict:
     if not uid:
         raise ValueError("update-event requires --uid.")
+    scope = event_scope(scope, rid)
     modules, registry, source, client = eds_client_for_calendar(calendar_id)
     if client.is_readonly():
         raise ValueError(f"Calendar is read-only: {source.get_display_name()}")
@@ -1027,12 +1046,14 @@ def eds_update_event(calendar_id: str, uid: str, rid: str, title: str, start: da
         generated_instance = True
     if not ok or existing is None:
         raise ValueError(f"Event not found: {uid}")
+    if scope == "single":
+        require_single_event(existing)
 
     dest_id = str(to_calendar_id or "").strip()
     if dest_id and dest_id != calendar_id:
         rrule = "" if (scope == "this" and rid) else extract_rrule(existing)
         payload = eds_create_event(dest_id, title, start, end, all_day, location, description, rrule, request_id, retry)
-        eds_delete_event(calendar_id, uid, rid if scope == "this" and rid else "")
+        eds_delete_event(calendar_id, uid, rid, scope)
         return payload
 
     keep_date = scope == "all"
@@ -1083,15 +1104,24 @@ def eds_update_event(calendar_id: str, uid: str, rid: str, title: str, start: da
     event = component_event(component, calendar, modules, client)
     if instance_edit:
         event["rid"] = rid
+        event["recurring"] = True
         event["id"] = ":".join(part for part in [calendar["id"], uid, rid] if part)
     merge_cache_event(event, series=not instance_edit)
     return {"ok": True, "provider": "evolution-data-server", "calendar": calendar, "event": event, "uid": uid, "rid": rid}
 
 
-def eds_delete_event(calendar_id: str, uid: str, rid: str = "") -> dict:
+def eds_delete_event(calendar_id: str, uid: str, rid: str = "", scope: str = "") -> dict:
+    scope = event_scope(scope, rid)
+    if scope == "all":
+        rid = ""
     modules, registry, source, client = eds_client_for_calendar(calendar_id)
     if client.is_readonly():
         raise ValueError(f"Calendar is read-only: {source.get_display_name()}")
+    if scope == "single":
+        ok, existing = client.get_object_sync(uid, None, None)
+        if not ok or existing is None:
+            raise ValueError(f"Event not found: {uid}")
+        require_single_event(existing)
     mod = modules.ECal.ObjModType.THIS if rid else modules.ECal.ObjModType.ALL
     ok = client.remove_object_sync(uid, rid or None, mod, modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE, None)
     if not ok:
@@ -3474,6 +3504,8 @@ def merge_cache_event(event: dict, series: bool = False) -> None:
                 if existing.get("uid") == local_event.get("uid") and existing.get("calendarId") == local_event.get("calendarId"):
                     found = True
                     next_event = dict(existing)
+                    if local_event.get("recurring") or existing.get("rid"):
+                        next_event["recurring"] = True
                     for key in ("title", "location", "description", "calendarName", "calendarColor"):
                         if key in local_event:
                             next_event[key] = local_event[key]
@@ -3751,7 +3783,7 @@ def main(argv: list[str]) -> int:
                 raise ValueError("delete-event requires --uid.")
             if args.provider not in ("eds", "evolution-data-server"):
                 raise ValueError("delete-event currently requires the evolution-data-server provider.")
-            return emit_json(eds_delete_event(args.calendar_id, args.uid, args.rid if args.scope != "all" else ""))
+            return emit_json(eds_delete_event(args.calendar_id, args.uid, args.rid, args.scope))
         if args.operation == "setup-caldav":
             if args.provider not in ("eds", "evolution-data-server"):
                 raise ValueError("setup-caldav currently requires the evolution-data-server provider.")
