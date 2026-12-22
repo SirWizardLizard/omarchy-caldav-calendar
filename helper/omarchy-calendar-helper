@@ -21,10 +21,10 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
@@ -50,6 +50,10 @@ MAX_CALDAV_REQUESTS = MAX_EVENTS + 2 * MAX_CALDAV_SYNC_PAGES
 CALDAV_SYNC_SECONDS = 45.0
 MAX_CALENDARS = 200
 MAX_FIRED = 2000
+MAX_SYNC_LOG_BYTES = 512 * 1024
+# Raise this when stored events must be read again to be shown correctly.
+EVENT_FORMAT = 2
+EDS_NO_WAIT = 0xFFFFFFFF
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 PRIVATE_CACHE_FILES = ("cache.json", "cache.lock", "cache.dirty.json", "reminders.json", "sync.log", "hidden.json")
@@ -512,10 +516,9 @@ def ical_value_to_iso(value, tzid: str, modules: EdsModules | None = None, clien
     zone = resolve_ical_timezone(modules, zone_name, client) if modules is not None else None
     if zone is not None and hasattr(value, "as_timet_with_zone"):
         return iso(datetime.fromtimestamp(value.as_timet_with_zone(zone), UTC)), False
-    if zone_name:
-        local = datetime(value.get_year(), value.get_month(), value.get_day(), value.get_hour(), value.get_minute(), value.get_second())
-        return iso(local.astimezone().astimezone(UTC)), False
-    return iso(datetime.fromtimestamp(value.as_timet(), UTC)), False
+    # A time without a zone means that time wherever the viewer is.
+    local = datetime(value.get_year(), value.get_month(), value.get_day(), value.get_hour(), value.get_minute(), value.get_second())
+    return iso(local.astimezone(UTC)), False
 
 
 def component_datetime(component_dt, modules: EdsModules | None = None, client=None) -> tuple[str, bool, str]:
@@ -590,8 +593,8 @@ def append_component_events(client, component, calendar: dict, window_start: dat
             except Exception:
                 pass
         event["start"] = start
-        event["end"] = end or start
         event["allDay"] = bool(event["allDay"] or all_day or end_all_day)
+        event["end"] = shown_end(start, end, event["allDay"])
         event["rid"] = event.get("rid") or ical_time_rid(instance_start) or iso_to_rid(start, event["allDay"])
         event["recurring"] = True
         event["id"] = ":".join(part for part in [event["calendarId"], event["uid"], event["rid"] or start] if part)
@@ -614,7 +617,8 @@ def append_component_events(client, component, calendar: dict, window_start: dat
             def get_timezone(tzid, *_args):
                 return resolve_ical_timezone(modules, str(tzid or ""), client)
 
-            generated = local_generator(ical, first, last, cb, None, get_timezone, None, utc_zone, None)
+            default_zone = resolve_ical_timezone(modules, local_tzid()) or utc_zone
+            generated = local_generator(ical, first, last, cb, None, get_timezone, None, default_zone, None)
         else:
             generated = client.generate_instances_for_object_sync(
                 ical,
@@ -660,6 +664,13 @@ def meeting_from_text(text: str) -> tuple[str, str]:
     return "", ""
 
 
+def shown_end(start: str, end: str, all_day: bool) -> str:
+    """An all-day event without an end lasts one day."""
+    if all_day and start and (not end or end <= start):
+        return (datetime.fromisoformat(start[:10]) + timedelta(days=1)).date().isoformat()
+    return end or start
+
+
 def component_event(component, calendar: dict, modules: EdsModules | None = None, client=None) -> dict:
     uid = component.get_uid() or ""
     rid = component.get_recurid_as_string() or ""
@@ -667,9 +678,9 @@ def component_event(component, calendar: dict, modules: EdsModules | None = None
     end, end_all_day, end_timezone = component_datetime(component.get_dtend(), modules, client)
     descriptions = component.get_descriptions() or []
     description = text_value(descriptions[0]) if descriptions else ""
-    status = str(component.get_status() or "").lower()
     ical = component.get_icalcomponent() if hasattr(component, "get_icalcomponent") else None
     conference = ical.as_ical_string() if ical is not None and hasattr(ical, "as_ical_string") else ""
+    status = re.search(r"^STATUS[^:\r\n]*:([A-Z-]+)", conference, re.MULTILINE | re.IGNORECASE)
     meeting_url, meeting_provider = meeting_from_text("\n".join([component.get_location() or "", description, conference]))
     return {
         "id": ":".join(part for part in [calendar["id"], uid, rid] if part),
@@ -682,10 +693,10 @@ def component_event(component, calendar: dict, modules: EdsModules | None = None
         "location": component.get_location() or "",
         "description": description,
         "start": start,
-        "end": end or start,
+        "end": shown_end(start, end, all_day or end_all_day),
         "allDay": all_day or end_all_day,
         "timezone": timezone or end_timezone,
-        "status": status,
+        "status": status[1].lower() if status else "confirmed",
         "meetingUrl": meeting_url,
         "meetingProvider": meeting_provider,
         "recurring": bool(hasattr(component, "has_recurrences") and component.has_recurrences()),
@@ -800,6 +811,433 @@ def ics_datetime(value: datetime, all_day: bool) -> str:
     return value.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
+ICAL_LINE = re.compile(r'([A-Za-z0-9-]+)((?:;[A-Za-z0-9-]+=(?:"[^"]*"|[^";:,]*)(?:,(?:"[^"]*"|[^";:,]*))*)*):(.*)', re.DOTALL)
+ICAL_DURATION = re.compile(r"([+-]?)P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", re.IGNORECASE)
+ICAL_WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+
+
+@dataclass(frozen=True)
+class IcalStamp:
+    """A date as iCalendar writes it: a wall time and the zone it is read in."""
+
+    wall: datetime
+    tzid: str = ""  # Empty means floating, "UTC" is written with a Z.
+    is_date: bool = False
+
+    @classmethod
+    def parse(cls, value: str, tzid: str = "") -> IcalStamp | None:
+        match = re.fullmatch(r"(\d{8})(?:T(\d{6})(Z?))?", str(value or "").strip())
+        if not match:
+            return None
+        try:
+            if match[2] is None:
+                return cls(datetime.strptime(match[1], "%Y%m%d"), "", True)
+            return cls(datetime.strptime(match[1] + match[2], "%Y%m%d%H%M%S"), "UTC" if match[3] else tzid)
+        except ValueError:
+            return None
+
+    def text(self) -> str:
+        if self.is_date:
+            return self.wall.strftime("%Y%m%d")
+        return self.wall.strftime("%Y%m%dT%H%M%S") + ("Z" if self.tzid == "UTC" else "")
+
+    def params(self) -> str:
+        if self.is_date:
+            return ";VALUE=DATE"
+        if self.tzid in ("", "UTC"):
+            return ""
+        return f';TZID="{self.tzid}"' if re.search(r"[;:,]", self.tzid) else f";TZID={self.tzid}"
+
+
+class VEvent:
+    """A stored event, edited one property at a time so the rest of it survives."""
+
+    def __init__(self, text: str):
+        lines = re.split(r"\r?\n", re.sub(r"\r?\n[ \t]", "", str(text or "")))
+        self.fields: list[tuple[str, str, str]] = []
+        self.nested: list[str] = []
+        depth = -1
+        for line in lines:
+            upper = line.strip().upper()
+            if depth < 0:
+                depth = 0 if upper == "BEGIN:VEVENT" else depth
+                continue
+            if depth == 0 and upper == "END:VEVENT":
+                break
+            if upper.startswith("BEGIN:"):
+                depth += 1
+            if depth:
+                self.nested.append(line)
+                depth -= upper.startswith("END:")
+                continue
+            match = ICAL_LINE.fullmatch(line)
+            # libical leaves an X-LIC-ERROR behind for each value it rejected.
+            if match and match[1].upper() != "X-LIC-ERROR":
+                self.fields.append((match[1].upper(), match[2], match[3]))
+
+    def copy(self) -> VEvent:
+        other = VEvent("")
+        other.fields, other.nested = list(self.fields), list(self.nested)
+        return other
+
+    def text(self) -> str:
+        return "\r\n".join(["BEGIN:VEVENT", *(name + params + ":" + value for name, params, value in self.fields), *self.nested, "END:VEVENT", ""])
+
+    def all(self, name: str) -> list[tuple[str, str]]:
+        return [(params, value) for key, params, value in self.fields if key == name]
+
+    def get(self, name: str) -> str:
+        return next((value for _params, value in self.all(name)), "")
+
+    def drop(self, *names: str) -> None:
+        self.fields = [field for field in self.fields if field[0] not in names]
+
+    def put(self, name: str, value: str, params: str = "") -> None:
+        index = next((i for i, field in enumerate(self.fields) if field[0] == name), len(self.fields))
+        self.drop(name)
+        self.fields.insert(index, (name, params, value))
+
+    def words(self, name: str) -> str:
+        return re.sub(r"\\(.)", lambda found: "\n" if found[1] in "nN" else found[1], self.get(name), flags=re.DOTALL)
+
+    def put_words(self, name: str, value: str) -> None:
+        if value:
+            self.put(name, ics_escape(value))
+        else:
+            self.drop(name)
+
+    def stamps(self, name: str) -> list[IcalStamp]:
+        found = []
+        for params, value in self.all(name):
+            found += [stamp for item in value.split(",") if (stamp := IcalStamp.parse(item, ical_param(params, "TZID")))]
+        return found
+
+    def put_stamp(self, name: str, stamp: IcalStamp, params: str = "") -> None:
+        self.put(name, stamp.text(), stamp.params() + params)
+
+    def span(self) -> tuple[IcalStamp, IcalStamp]:
+        start = next(iter(self.stamps("DTSTART")), None)
+        if start is None:
+            raise ValueError("The stored event has no start time.")
+        end = next(iter(self.stamps("DTEND")), None)
+        if end is None:
+            end = replace(start, wall=start.wall + parse_ical_duration(self.get("DURATION")))
+        if start.is_date and end.wall <= start.wall:
+            end = replace(start, wall=start.wall + timedelta(days=1))
+        return start, end
+
+    def put_span(self, start: IcalStamp, end: IcalStamp) -> None:
+        # A leftover DURATION would override the new end.
+        self.drop("DURATION")
+        self.put_stamp("DTSTART", start)
+        self.put_stamp("DTEND", end)
+
+
+@dataclass(frozen=True)
+class EventEdit:
+    title: str
+    location: str
+    start: datetime
+    end: datetime
+    all_day: bool
+
+
+class IcalClock:
+    """Convert between instants and the wall times calendars store."""
+
+    def __init__(self, modules: EdsModules, client=None):
+        self.modules, self.client, self.zones = modules, client, {}
+        name = local_tzid()
+        self.local = name if name and self.zone(name) is not None else "UTC"
+
+    def zone(self, tzid: str):
+        if tzid not in self.zones:
+            self.zones[tzid] = resolve_ical_timezone(self.modules, tzid, self.client)
+        return self.zones[tzid]
+
+    def stamp(self, instant: datetime, tzid: str) -> IcalStamp:
+        if tzid == "UTC":
+            return IcalStamp(instant.astimezone(UTC).replace(tzinfo=None), tzid)
+        zone = self.zone(tzid) if tzid else None
+        if zone is None:
+            return IcalStamp(instant.astimezone().replace(tzinfo=None), tzid)
+        utc_zone = self.modules.ICalGLib.Timezone.get_utc_timezone()
+        value = self.modules.ICalGLib.Time.new_from_timet_with_zone(int(instant.timestamp()), 0, utc_zone).convert_to_zone(zone)
+        return IcalStamp(datetime(value.get_year(), value.get_month(), value.get_day(), value.get_hour(), value.get_minute(), value.get_second()), tzid)
+
+    def instant(self, stamp: IcalStamp) -> datetime:
+        if stamp.tzid == "UTC":
+            return stamp.wall.replace(tzinfo=UTC)
+        zone = self.zone(stamp.tzid) if stamp.tzid else None
+        if zone is None:
+            return stamp.wall.astimezone(UTC)
+        value = self.modules.ICalGLib.Time.new_from_string(stamp.wall.strftime("%Y%m%dT%H%M%S"))
+        return datetime.fromtimestamp(value.as_timet_with_zone(zone), UTC)
+
+    def convert(self, stamp: IcalStamp, tzid: str) -> IcalStamp:
+        return stamp if stamp.is_date or stamp.tzid == tzid else self.stamp(self.instant(stamp), tzid)
+
+    def same(self, one: IcalStamp, two: IcalStamp) -> bool:
+        if one.is_date or two.is_date:
+            return one.is_date and two.is_date and one.wall == two.wall
+        return self.instant(one) == self.instant(two)
+
+
+def ical_param(params: str, name: str) -> str:
+    match = re.search(rf';{name}=("[^"]*"|[^;:,]*)', params, re.IGNORECASE)
+    return match[1].strip('"') if match else ""
+
+
+def parse_ical_duration(value: str) -> timedelta:
+    match = ICAL_DURATION.fullmatch(str(value or "").strip())
+    if not match:
+        return timedelta(0)
+    weeks, days, hours, minutes, seconds = (int(part or 0) for part in match.groups()[1:])
+    span = timedelta(weeks=weeks, days=days, hours=hours, minutes=minutes, seconds=seconds)
+    return -span if match[1] == "-" else span
+
+
+def local_tzid() -> str:
+    path = os.environ.get("TZ", "").lstrip(":") or os.path.realpath("/etc/localtime")
+    return path.rsplit("/zoneinfo/", 1)[-1] if "/zoneinfo/" in path or not path.startswith("/") else ""
+
+
+def rule_parts(rule: str) -> dict[str, str]:
+    return {key.strip().upper(): value.strip() for key, found, value in (item.partition("=") for item in str(rule or "").split(";")) if found}
+
+
+def join_rule(parts: dict[str, str]) -> str:
+    return ";".join(f"{key}={value}" for key, value in parts.items())
+
+
+def until_end_of_day(day: datetime, tzid: str, clock: IcalClock) -> str:
+    """A timed series needs UNTIL in UTC, late enough to keep that evening's event."""
+    end = IcalStamp(day.replace(hour=23, minute=59, second=59), tzid)
+    return (clock.convert(end, "UTC") if tzid else end).text()
+
+
+def finish_rrule(rule: str, tzid: str, all_day: bool, clock: IcalClock) -> str:
+    """Turn the last day picked in the form into the UNTIL its event type needs."""
+    parts = rule_parts(rule)
+    until = IcalStamp.parse(parts.get("UNTIL", ""))
+    if until is not None and all_day:
+        parts["UNTIL"] = until.wall.strftime("%Y%m%d")
+    elif until is not None and until.is_date:
+        parts["UNTIL"] = until_end_of_day(until.wall, tzid, clock)
+    return join_rule(parts)
+
+
+def shift_rule_days(rule: str, start: IcalStamp, days: int) -> str | None:
+    """Move the days a rule names, or None if that would pick different dates."""
+    parts = rule_parts(rule)
+    if not days or not parts:
+        return rule
+    freq = parts.get("FREQ", "").upper()
+    by_month = freq in ("MONTHLY", "YEARLY")
+    if any(key in parts for key in ("BYSETPOS", "BYYEARDAY", "BYWEEKNO")) or ("BYMONTH" in parts and not by_month):
+        return None
+    if by_month:
+        if "BYDAY" in parts and "BYMONTHDAY" not in parts:
+            return None
+        # Other days of the month do not exist in every month.
+        dates = [int(day) for day in parts.get("BYMONTHDAY", str(start.wall.day)).split(",")]
+        if any(not 1 <= day <= 28 or not 1 <= day + days <= 28 for day in dates):
+            return None
+        if "BYMONTHDAY" in parts:
+            parts["BYMONTHDAY"] = ",".join(str(day + days) for day in dates)
+    elif "BYMONTHDAY" in parts:
+        return None
+
+    def moved(code: str) -> str:
+        return ICAL_WEEKDAYS[(ICAL_WEEKDAYS.index(code) + days) % 7]
+
+    if "BYDAY" in parts:
+        codes = parts["BYDAY"].upper().split(",")
+        if any(code not in ICAL_WEEKDAYS for code in codes):
+            return None
+        parts["BYDAY"] = ",".join(moved(code) for code in codes)
+        if parts.get("INTERVAL", "1") != "1":
+            parts["WKST"] = moved(parts.get("WKST", "MO").upper())
+    return join_rule(parts)
+
+
+def occurrence_stamp(rid: str, start: IcalStamp, clock: IcalClock) -> IcalStamp:
+    """Read an occurrence ID the way its series writes dates."""
+    stamp = IcalStamp.parse(rid, start.tzid)
+    if stamp is None:
+        raise ValueError(f"Invalid recurrence instance: {rid}")
+    return series_stamp(stamp, start, clock)
+
+
+def series_stamp(stamp: IcalStamp, start: IcalStamp, clock: IcalClock) -> IcalStamp:
+    if start.is_date:
+        return IcalStamp(datetime.combine(stamp.wall.date(), datetime.min.time()), "", True)
+    if stamp.is_date:
+        return replace(start, wall=datetime.combine(stamp.wall.date(), start.wall.time()))
+    # Evolution writes some deleted dates without the zone of their series.
+    return replace(stamp, tzid=start.tzid) if not stamp.tzid else clock.convert(stamp, start.tzid)
+
+
+def find_override(overrides: list[VEvent], rid: str, start: IcalStamp | None, clock: IcalClock) -> VEvent | None:
+    for override in overrides:
+        if override.get("RECURRENCE-ID") == rid:
+            return override
+    if start is None:
+        return None
+    wanted = occurrence_stamp(rid, start, clock)
+    return next((item for item in overrides for stamp in item.stamps("RECURRENCE-ID") if series_stamp(stamp, start, clock) == wanted), None)
+
+
+def requested_span(edit: EventEdit, start_tzid: str, end_tzid: str, clock: IcalClock) -> tuple[IcalStamp, IcalStamp]:
+    if edit.all_day:
+        first, last = (IcalStamp(value.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None), "", True) for value in (edit.start, edit.end))
+        return first, last if last.wall > first.wall else replace(first, wall=first.wall + timedelta(days=1))
+    return clock.stamp(edit.start, start_tzid), clock.stamp(edit.end, end_tzid)
+
+
+def keeps_time(edit: EventEdit, start: IcalStamp, end: IcalStamp, clock: IcalClock) -> bool:
+    first, last = requested_span(edit, "UTC", "UTC", clock)
+    return clock.same(first, start) and clock.same(last, end)
+
+
+def edit_words(event: VEvent, seen: VEvent, edit: EventEdit) -> None:
+    """Write the title and location only if they differ from what the form showed."""
+    if edit.title != (seen.words("SUMMARY") or "(No title)"):
+        event.put_words("SUMMARY", edit.title)
+    if edit.location != seen.words("LOCATION"):
+        event.put_words("LOCATION", edit.location)
+
+
+def edit_occurrence(master: VEvent | None, overrides: list[VEvent], rid: str, edit: EventEdit, clock: IcalClock) -> VEvent:
+    start, end = master.span() if master is not None else (None, None)
+    override = find_override(overrides, rid, start, clock)
+    if override is not None:
+        event = override.copy()
+    elif master is None:
+        raise ValueError("This occurrence was not found. Sync and try again.")
+    else:
+        event = master.copy()
+        event.drop("RRULE", "RDATE", "EXDATE", "EXRULE")
+        occurrence = occurrence_stamp(rid, start, clock)
+        event.put_span(occurrence, occurrence_end(occurrence, start, end, clock))
+        event.put_stamp("RECURRENCE-ID", occurrence)
+    edit_words(event, event, edit)
+    retime_event(event, edit, clock)
+    return event
+
+
+def occurrence_end(occurrence: IcalStamp, start: IcalStamp, end: IcalStamp, clock: IcalClock) -> IcalStamp:
+    length = clock.convert(end, start.tzid).wall - start.wall
+    return clock.convert(replace(occurrence, wall=occurrence.wall + length), end.tzid)
+
+
+def retime_event(event: VEvent, edit: EventEdit, clock: IcalClock) -> None:
+    start, end = event.span()
+    if not keeps_time(edit, start, end, clock):
+        zones = ("UTC", "UTC") if start.is_date else (start.tzid, end.tzid)
+        event.put_span(*requested_span(edit, *zones, clock))
+
+
+def edit_series(master: VEvent, overrides: list[VEvent], rid: str, edit: EventEdit, clock: IcalClock) -> tuple[VEvent, list[VEvent]]:
+    """Apply an edit made on one occurrence to its whole series.
+
+    Deleted dates stay deleted, and occurrences that were moved on their own stay
+    where they were put. Returns the series and its overrides in the same order.
+    """
+    start, end = master.span()
+    occurrence = occurrence_stamp(rid, start, clock) if rid else start
+    seen = find_override(overrides, rid, start, clock) if rid else None
+    seen_start, seen_end = seen.span() if seen is not None else (occurrence, occurrence_end(occurrence, start, end, clock))
+    edited = master.copy()
+    edit_words(edited, seen or master, edit)
+    changed = [item.copy() for item in overrides]
+    for item in changed:
+        for name in ("SUMMARY", "LOCATION"):
+            if item.words(name) == master.words(name):
+                item.put_words(name, edited.words(name))
+    if keeps_time(edit, seen_start, seen_end, clock):
+        return edited, changed
+
+    rule = master.get("RRULE")
+    if any(key in rule_parts(rule) for key in ("BYHOUR", "BYMINUTE", "BYSECOND")):
+        raise ValueError("This series sets its times in its repeat rule. Change it in the app that created it.")
+
+    def day_in(stamp: IcalStamp, tzid: str) -> datetime:
+        return clock.convert(stamp, tzid).wall.replace(hour=0, minute=0, second=0)
+
+    def plan(tzid: str):
+        """The new span in a zone, and how far the series' own dates move in it."""
+        first, last = requested_span(edit, tzid, tzid, clock)
+        shift = (day_in(first, tzid) - day_in(seen_start, tzid)) + (day_in(occurrence, tzid) - day_in(occurrence, occurrence.tzid))
+        return tzid, first, last, shift.days, shift_rule_days(rule, start, shift.days)
+
+    # UTC drifts by an hour at every clock change, so adopt the local zone.
+    in_utc = start.tzid == "UTC"
+    target = "" if edit.all_day else clock.local if start.is_date or in_utc else start.tzid
+    tzid, first, last, days, new_rule = plan(target)
+    if new_rule is None and in_utc and not edit.all_day:
+        if is_omarchy_source_uid(master.get("UID")):
+            # Older versions stored the local days that were picked beside a UTC time.
+            new_rule = rule
+        else:
+            tzid, first, last, days, new_rule = plan("UTC")
+    if new_rule is None:
+        raise ValueError("That time falls on a different date in the time zone of this series. Choose a time on the same date, or change it in the app that created it.")
+
+    def at_new_time(day: datetime) -> IcalStamp:
+        return IcalStamp(datetime.combine(day.date() + timedelta(days=days), first.wall.time()), tzid, edit.all_day)
+
+    def moved(stamp: IcalStamp) -> IcalStamp | None:
+        old = series_stamp(stamp, start, clock)
+        return at_new_time(old.wall) if old.wall.time() == start.wall.time() else None
+
+    new_start = at_new_time(start.wall)
+    new_length = last.wall - first.wall
+
+    def new_end(begin: IcalStamp) -> IcalStamp:
+        result = replace(begin, wall=begin.wall + new_length)
+        keep_zone = not end.is_date and not begin.is_date and begin.tzid == start.tzid
+        return clock.convert(result, end.tzid) if keep_zone else result
+
+    edited.put_span(new_start, new_end(new_start))
+    parts = rule_parts(new_rule)
+    until = IcalStamp.parse(parts.get("UNTIL", ""), start.tzid)
+    if until is not None:
+        final = until if start.is_date or until.is_date else clock.convert(until, start.tzid)
+        early = not start.is_date and not until.is_date and final.wall.time() < start.wall.time()
+        day = final.wall.replace(hour=0, minute=0, second=0) + timedelta(days=days - early)
+        parts["UNTIL"] = day.strftime("%Y%m%d") if edit.all_day else until_end_of_day(day, tzid, clock)
+    if parts:
+        edited.put("RRULE", join_rule(parts))
+
+    # A deleted date that no longer matches the series has no effect. Drop it.
+    deleted = [stamp for old in master.stamps("EXDATE") if (stamp := moved(old))]
+    edited.drop("EXDATE")
+    if deleted:
+        edited.put("EXDATE", ",".join(dict.fromkeys(stamp.text() for stamp in deleted)), new_start.params())
+    extra = [] if any("PERIOD" in params.upper() for params, _value in master.all("RDATE")) else master.stamps("RDATE")
+    if extra:
+        edited.drop("RDATE")
+        for old in extra:
+            stamp = moved(old) or (old if start.is_date == edit.all_day else at_new_time(series_stamp(old, start, clock).wall))
+            edited.fields.append(("RDATE", stamp.params(), stamp.text()))
+
+    old_length = clock.convert(end, start.tzid).wall - start.wall
+    for item in changed:
+        old_id = next(iter(item.stamps("RECURRENCE-ID")), None)
+        new_id = moved(old_id) if old_id is not None else None
+        if new_id is None:
+            continue
+        own_start, own_end = item.span()
+        span = ";RANGE=THISANDFUTURE" if ical_param(item.all("RECURRENCE-ID")[0][0], "RANGE") else ""
+        item.put_stamp("RECURRENCE-ID", new_id, span)
+        if clock.same(own_start, series_stamp(old_id, start, clock)):
+            own_length = clock.convert(own_end, own_start.tzid).wall - own_start.wall
+            same_kind = own_start.is_date == edit.all_day
+            item.put_span(new_id, new_end(new_id) if own_length == old_length or not same_kind else replace(new_id, wall=new_id.wall + own_length))
+    return edited, changed
+
+
 def source_for_calendar(registry, calendar_id: str, modules: EdsModules):
     if calendar_id:
         source = registry.ref_source(calendar_id)
@@ -821,11 +1259,110 @@ def source_for_calendar(registry, calendar_id: str, modules: EdsModules):
     raise ValueError("No enabled calendars found.")
 
 
+def connect_calendar(modules: EdsModules, source, seconds: float):
+    """Open a calendar, waiting only until it is ready.
+
+    connect_sync always waits out its whole timeout, because no main loop runs
+    here to deliver the connection status. So run one until it arrives.
+    """
+    client = modules.ECal.Client.connect_sync(source, modules.ECal.ClientSourceType.EVENTS, EDS_NO_WAIT, None)
+    context = modules.GLib.MainContext.default()
+    ready = modules.EDataServer.SourceConnectionStatus.CONNECTED
+    deadline = time.monotonic() + seconds
+    while source.get_connection_status() != ready and time.monotonic() < deadline:
+        if not context.iteration(False):
+            time.sleep(0.01)
+    return client
+
+
+def wait_for_refresh(client, seconds: float) -> None:
+    """Fetch a remote calendar into Evolution, which reports only that data changed."""
+    def revision() -> str:
+        _ok, value = client.get_backend_property_sync("revision", None)
+        return str(value or "")
+
+    before = latest = revision()
+    client.refresh_sync(None)
+    deadline = time.monotonic() + seconds
+    quiet_since = None
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+        current = revision()
+        if current != latest:
+            latest, quiet_since = current, time.monotonic()
+        elif latest != before and time.monotonic() - quiet_since > 0.5:
+            return
+
+
+def remote_events(modules: EdsModules, registry, source, uid: str) -> list[VEvent]:
+    """Read an event from its server, or return nothing if that is not possible."""
+    collection = source_webdav_url(source, modules)
+    username, password = lookup_source_credentials(source, registry, modules)
+    if not collection or not username or not password:
+        return []
+    known = (event.get("hrefUid") for event in (read_cache() or {}).get("events") or [] if event.get("uid") == uid and event.get("calendarId") == source.get_uid())
+    href = urljoin(collection.rstrip("/") + "/", quote(next(filter(None, known), uid), safe="@") + ".ics")
+    status, body, _headers = caldav_http("GET", href, username, password, headers={"Accept": "text/calendar"}, timeout=8, redirect_collection=collection)
+    texts = [body.decode("utf-8", "replace")] if status == 200 else []
+    if not texts:
+        status, body, _headers = caldav_http("REPORT", collection, username, password, uid_report_body(uid), {"Depth": "1", "Content-Type": "application/xml; charset=utf-8"}, timeout=8)
+        try:
+            texts = [str(item.get("ics") or "") for item in parse_dav_items(body, collection)[1]] if status == 207 else []
+        except ET.ParseError:
+            texts = []
+    blocks = [block for text in texts for block in re.findall(r"^BEGIN:VEVENT\r?$.*?^END:VEVENT\r?$", text, re.MULTILINE | re.DOTALL | re.IGNORECASE)]
+    return [event for event in map(VEvent, blocks) if event.words("UID") == uid]
+
+
+def event_facts(events: list[VEvent], exact: bool) -> dict:
+    """Summarize events so that two copies compare equal however they are written."""
+    facts = {}
+    for event in events:
+        rule = {key: sorted(value.upper().split(",")) for key, value in rule_parts(event.get("RRULE")).items() if key != "WKST" and (key, value) != ("INTERVAL", "1")}
+        words = [event.words(name).strip() for name in ("SUMMARY", "DESCRIPTION", "LOCATION", "STATUS", "DTSTART", "DTEND", "DURATION")]
+        stamps = [event.get(name) for name in ("DTSTAMP", "LAST-MODIFIED")] if exact else []
+        facts[event.get("RECURRENCE-ID")] = (words, event.get("SEQUENCE") or "0", rule, sorted(stamp.text() for stamp in event.stamps("EXDATE")), stamps)
+    return facts
+
+
+def settle_remote_event(modules: EdsModules, registry, source, client, uid: str) -> None:
+    """Wait until Evolution holds the server's version of an event.
+
+    Evolution saves whole events, so saving from an outdated copy would undo a
+    change made on another device.
+    """
+    # Calendars on this computer have nothing to fetch.
+    if not client.check_refresh_supported():
+        return
+    remote = remote_events(modules, registry, source, uid)
+    if not remote:
+        wait_for_refresh(client, 8)
+        return
+
+    def current(exact: bool) -> bool:
+        try:
+            master, stored = stored_event(modules, client, uid)
+        except ValueError:
+            return False
+        return event_facts([master, *stored] if master else stored, exact) == event_facts(remote, exact)
+
+    if current(True):
+        return
+    client.refresh_sync(None)
+    started = time.monotonic()
+    while time.monotonic() - started < 20:
+        time.sleep(0.1)
+        # Dates alone can differ because Evolution rewrites them.
+        if current(True) or (time.monotonic() - started > 8 and current(False)):
+            return
+    raise ValueError("This event was changed on another device and is still being fetched. Try again in a moment.")
+
+
 def eds_client_for_calendar(calendar_id: str):
     modules = load_eds_modules()
     registry = modules.EDataServer.SourceRegistry.new_sync(None)
     source = source_for_calendar(registry, calendar_id, modules)
-    client = modules.ECal.Client.connect_sync(source, modules.ECal.ClientSourceType.EVENTS, 8, None)
+    client = connect_calendar(modules, source, 8)
     return modules, registry, source, client
 
 
@@ -870,8 +1407,12 @@ def normalize_rrule(value: str) -> str:
     return ";".join(ordered)
 
 
-def event_component_from_fields(modules: EdsModules, uid: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, rrule: str = ""):
+def event_component_from_fields(modules: EdsModules, uid: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, rrule: str = "", clock: IcalClock | None = None):
     now = datetime.now(UTC)
+    # A repeat rule names local days and hours, so its series needs the local zone.
+    clock = clock or IcalClock(modules)
+    tzid = clock.local if rrule else "UTC"
+    first, last = requested_span(EventEdit(title, location, start, end, all_day), tzid, tzid, clock)
     lines = [
         "BEGIN:VEVENT",
         f"UID:{uid}",
@@ -880,12 +1421,8 @@ def event_component_from_fields(modules: EdsModules, uid: str, title: str, start
         f"LAST-MODIFIED:{ics_datetime(now, False)}",
         f"SUMMARY:{ics_escape(title or '(No title)')}",
     ]
-    if all_day:
-        lines.append(f"DTSTART;VALUE=DATE:{ics_datetime(start, True)}")
-        lines.append(f"DTEND;VALUE=DATE:{ics_datetime(end, True)}")
-    else:
-        lines.append(f"DTSTART:{ics_datetime(start, False)}")
-        lines.append(f"DTEND:{ics_datetime(end, False)}")
+    lines.append(f"DTSTART{first.params()}:{first.text()}")
+    lines.append(f"DTEND{last.params()}:{last.text()}")
     if location:
         lines.append(f"LOCATION:{ics_escape(location)}")
     if description:
@@ -899,20 +1436,45 @@ def event_component_from_fields(modules: EdsModules, uid: str, title: str, start
     return ical
 
 
-def eds_create_event(calendar_id: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, rrule: str = "") -> dict:
+def previous_create(modules, client, uid: str):
+    """A lost reply or a failed cache write can follow a successful EDS write."""
+    try:
+        ok, existing = client.get_object_sync(uid, None, None)
+    except modules.GLib.Error as error:
+        if error.matches(modules.ECal.Client.error_quark(), modules.ECal.ClientError.OBJECT_NOT_FOUND):
+            return None
+        raise
+    if not ok or existing is None:
+        raise RuntimeError("Could not check the previous save. Try again after syncing.")
+    return existing
+
+
+def eds_create_event(calendar_id: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, rrule: str = "", request_id: str = "", retry: bool = False) -> dict:
     modules, registry, source, client = eds_client_for_calendar(calendar_id)
     if client.is_readonly():
         raise ValueError(f"Calendar is read-only: {source.get_display_name()}")
 
-    uid = f"omarchy-calendar-{uuid4()}"
-    ical = event_component_from_fields(modules, uid, title, start, end, all_day, location, description, rrule)
-    ok, created_uid = client.create_object_sync(ical, modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE, None)
-    if not ok:
-        raise ValueError("EDS create_object_sync returned false.")
+    uid = f"omarchy-calendar-{request_id or uuid4()}"
+    clock = IcalClock(modules, client)
+    rrule = finish_rrule(rrule, clock.local, all_day, clock)
+    ical = event_component_from_fields(modules, uid, title, start, end, all_day, location, description, rrule, clock)
+    existing = previous_create(modules, client, uid) if retry and request_id else None
+    created_uid = uid
+    if existing is None:
+        ok, created_uid = client.create_object_sync(ical, modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE, None)
+        if not ok:
+            raise ValueError("EDS create_object_sync returned false.")
     calendar = source_calendar(source, registry, modules)
     calendar["readonly"] = False
     component = modules.ECal.Component.new_from_icalcomponent(ical.clone())
-    event = component_event(component, calendar)
+    event = component_event(component, calendar, modules, client)
+    if existing is not None:
+        saved = modules.ECal.Component.new_from_icalcomponent(existing.clone())
+        stored = component_event(saved, calendar, modules, client)
+        fields = ("title", "start", "end", "allDay", "location", "description")
+        if any(stored[key] != event[key] for key in fields) or normalize_rrule(extract_rrule(existing)) != normalize_rrule(rrule):
+            raise ValueError("This draft was already saved with different details. Sync and edit the saved event.")
+        component, event = saved, stored
     created_events = created_event_instances(modules, client, component, calendar, event, start, end, rrule)
     merge_cache_created_series(created_events, event)
     return {"ok": True, "provider": "evolution-data-server", "calendar": calendar, "event": event, "events": created_events, "uid": created_uid or uid}
@@ -921,13 +1483,7 @@ def eds_create_event(calendar_id: str, title: str, start: datetime, end: datetim
 def created_event_instances(modules: EdsModules, client, component, calendar: dict, event: dict, start: datetime, end: datetime, rrule: str) -> list:
     if not rrule:
         return [event]
-    cached = read_cache() or {}
-    cached_range = cached.get("range") if isinstance(cached.get("range"), dict) else {}
-    cached_start = parse_event_instant(cached_range.get("start"))
-    cached_end = parse_event_instant(cached_range.get("end"))
-    now = datetime.now(UTC)
-    window_start = min(start, cached_start or now - timedelta(days=400))
-    window_end = max(end, cached_end or now + timedelta(days=400))
+    window_start, window_end = expansion_window(start, end)
     expanded = []
     if append_component_events(client, component, calendar, window_start, window_end, expanded, modules):
         return expanded or [event]
@@ -951,124 +1507,219 @@ def extract_rrule(component) -> str:
     text = ical.as_ical_string() if ical is not None and hasattr(ical, "as_ical_string") else ""
     for raw in str(text).replace("\r\n ", "").replace("\n ", "").splitlines():
         line = raw.strip()
-        if line.upper().startswith("RRULE:"):
-            return line.split(":", 1)[1].strip()
+        # Evolution adds parameters to the rules it stores.
+        match = ICAL_LINE.fullmatch(line)
+        if match and match[1].upper() == "RRULE":
+            return match[3].strip()
     return ""
 
 
-def recurrence_id_time(modules: EdsModules, rid: str, template, client=None):
-    text = str(rid or "").strip()
-    if re.fullmatch(r"\d{8}", text):
-        stamp = modules.ICalGLib.Time.new_from_string(text)
-        if stamp is not None and hasattr(stamp, "set_is_date"):
-            stamp.set_is_date(1)
-        return stamp
-    if re.fullmatch(r"\d{8}T\d{6}", text):
-        stamp = modules.ICalGLib.Time.new_from_string(text)
-        if stamp is None:
-            return None
-        tzid = template.get_tzid() if template is not None and hasattr(template, "get_tzid") else ""
-        zone = resolve_ical_timezone(modules, tzid, client)
-        if zone is not None:
-            stamp.set_timezone(zone)
-        return stamp
+def event_scope(scope: str, rid: str) -> str:
+    scope = scope or ("this" if rid else "single")
+    if scope not in ("single", "this", "all") or (scope == "single" and rid):
+        raise ValueError("Invalid event scope.")
+    if scope == "this" and not rid.strip():
+        raise ValueError("Missing occurrence ID. Sync before changing this occurrence.")
+    return scope
+
+
+def require_single_event(event) -> None:
+    # Check the stored object too, as older snapshots can lack the recurring flag.
+    ical = event.as_ical_string() if hasattr(event, "as_ical_string") else event.text()
+    if not ical:
+        raise ValueError("Could not verify whether this event repeats. Sync and try again.")
+    if re.search(r"^(?:RRULE|RDATE|RECURRENCE-ID)[:;]", ical, re.MULTILINE | re.IGNORECASE):
+        raise ValueError("This event repeats. Sync and choose an occurrence or the entire series.")
+
+
+def stored_event(modules: EdsModules, client, uid: str) -> tuple[VEvent | None, list[VEvent]]:
+    """Return a stored event, and the occurrences of it that were changed on their own."""
     try:
-        instant = datetime.strptime(text, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
-    except ValueError:
-        return None
-    utc_zone = modules.ICalGLib.Timezone.get_utc_timezone()
-    stamp = modules.ICalGLib.Time.new_from_timet_with_zone(int(instant.timestamp()), 0, utc_zone)
-    tzid = template.get_tzid() if template is not None and hasattr(template, "get_tzid") else ""
-    zone = resolve_ical_timezone(modules, tzid, client)
-    if zone is not None:
-        stamp = stamp.convert_to_zone(zone)
-        stamp.set_timezone(zone)
-    return stamp
+        ok, found = client.get_objects_for_uid_sync(uid, None)
+    except modules.GLib.Error as error:
+        if not error.matches(modules.ECal.Client.error_quark(), modules.ECal.ClientError.OBJECT_NOT_FOUND):
+            raise
+        ok, found = False, []
+    items = [VEvent(component.get_as_string()) for component in found or []] if ok else []
+    if not items:
+        raise ValueError(f"Event not found: {uid}")
+    masters = [item for item in items if not item.get("RECURRENCE-ID")]
+    return (masters[0] if masters else None), [item for item in items if item.get("RECURRENCE-ID")]
 
 
-def eds_update_event(calendar_id: str, uid: str, rid: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, scope: str = "", to_calendar_id: str = "") -> dict:
+def write_event(modules: EdsModules, client, event: VEvent, scope) -> None:
+    if not client.modify_object_sync(ical_component(modules, event), scope, modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE, None):
+        raise ValueError("EDS modify_object_sync returned false.")
+
+
+def ical_component(modules: EdsModules, event: VEvent):
+    ical = modules.ICalGLib.Component.new_from_string(event.text())
+    if not ical:
+        raise ValueError("Failed to build iCalendar event.")
+    return ical
+
+
+def write_series(modules: EdsModules, client, uid: str, before: tuple[VEvent, list[VEvent]], after: tuple[VEvent, list[VEvent]]) -> None:
+    scopes, flags = modules.ECal.ObjModType, modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE
+
+    def replace_override(old: VEvent, new: VEvent) -> None:
+        write_event(modules, client, new, scopes.THIS)
+        if old.get("RECURRENCE-ID") != new.get("RECURRENCE-ID"):
+            client.remove_object_sync(uid, old.get("RECURRENCE-ID"), scopes.ONLY_THIS, flags, None)
+
+    changed = [(old, new) for old, new in zip(before[1], after[1]) if old.text() != new.text()]
+    write_event(modules, client, after[0], scopes.ALL)
+    started = []
+    try:
+        for old, new in changed:
+            started.append((old, new))
+            replace_override(old, new)
+        # Removing an old occurrence ID also marks its date as deleted.
+        if any(old.get("RECURRENCE-ID") != new.get("RECURRENCE-ID") for old, new in changed):
+            write_event(modules, client, after[0], scopes.ALL)
+    except Exception:
+        for old, new in started:
+            try:
+                replace_override(new, old)
+            except Exception as error:
+                sync_log("series-restore-failed", uid=uid, error=str(error)[:200])
+        write_event(modules, client, before[0], scopes.ALL)
+        raise
+
+
+def series_events(modules: EdsModules, client, calendar: dict, master: VEvent, overrides: list[VEvent], start: datetime, end: datetime) -> list:
+    text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + "".join(item.text() for item in (master, *overrides)) + "END:VCALENDAR\r\n"
+    try:
+        events, complete = events_from_ics(text, calendar, client, modules, *expansion_window(start, end))
+    except Exception as error:
+        # The event is already saved. The next sync can still list its dates.
+        sync_log("series-expand-failed", calendarId=calendar.get("id"), error=str(error)[:200])
+        return []
+    return events if complete else []
+
+
+def expansion_window(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    cached = read_cache() or {}
+    cached_range = cached.get("range") if isinstance(cached.get("range"), dict) else {}
+    now = datetime.now(UTC)
+    window_start = min(start, parse_event_instant(cached_range.get("start")) or now - timedelta(days=400))
+    window_end = max(end, parse_event_instant(cached_range.get("end")) or now + timedelta(days=400))
+    return window_start, window_end
+
+
+def eds_update_event(calendar_id: str, uid: str, rid: str, title: str, start: datetime, end: datetime, all_day: bool, location: str, description: str, scope: str = "", to_calendar_id: str = "", request_id: str = "", retry: bool = False) -> dict:
     if not uid:
         raise ValueError("update-event requires --uid.")
+    scope = event_scope(scope, rid)
     modules, registry, source, client = eds_client_for_calendar(calendar_id)
     if client.is_readonly():
         raise ValueError(f"Calendar is read-only: {source.get_display_name()}")
 
-    instance_edit = scope == "this" and bool(rid)
-    generated_instance = False
-    try:
-        ok, existing = client.get_object_sync(uid, rid if instance_edit else None, None)
-    except Exception:
-        ok, existing = False, None
-    if instance_edit and (not ok or existing is None):
-        ok, existing = client.get_object_sync(uid, None, None)
-        generated_instance = True
-    if not ok or existing is None:
-        raise ValueError(f"Event not found: {uid}")
+    settle_remote_event(modules, registry, source, client, uid)
+    master, overrides = stored_event(modules, client, uid)
+    if scope == "single":
+        require_single_event(master or overrides[0])
+    clock = IcalClock(modules, client)
+    edit = EventEdit(title or "(No title)", location or "", start, end, all_day)
+    if scope == "this":
+        event, changed = edit_occurrence(master, overrides, rid, edit, clock), []
+    elif master is None:
+        raise ValueError("Only one occurrence of this series is in this calendar. Edit that occurrence instead.")
+    else:
+        event, changed = edit_series(master, overrides, rid, edit, clock)
 
     dest_id = str(to_calendar_id or "").strip()
     if dest_id and dest_id != calendar_id:
-        rrule = "" if (scope == "this" and rid) else extract_rrule(existing)
-        payload = eds_create_event(dest_id, title, start, end, all_day, location, description, rrule)
-        eds_delete_event(calendar_id, uid, rid if scope == "this" and rid else "")
+        # The description and everything else travel with the stored event.
+        payload = eds_copy_event(dest_id, event, changed, client, start, end, request_id, retry)
+        eds_delete_event(calendar_id, uid, rid, scope)
         return payload
 
-    keep_date = scope == "all"
-    mod = modules.ECal.ObjModType.THIS if instance_edit else modules.ECal.ObjModType.ALL
-    old_start = existing.get_dtstart()
-    old_end = existing.get_dtend()
-    if generated_instance:
-        recurrence_id = recurrence_id_time(modules, rid, old_start, client)
-        if recurrence_id is None or not hasattr(existing, "set_recurrenceid"):
-            raise ValueError(f"Invalid recurrence instance: {rid}")
-        existing.set_recurrenceid(recurrence_id)
-    tzid = old_start.get_tzid() if old_start else ""
-    zone = resolve_ical_timezone(modules, tzid, client)
-    utc_zone = modules.ICalGLib.Timezone.get_utc_timezone()
-
-    def to_ical(dt, template):
-        stamp = modules.ICalGLib.Time.new_from_timet_with_zone(int(dt.timestamp()), 0, utc_zone)
-        if zone is not None:
-            stamp = stamp.convert_to_zone(zone)
-            stamp.set_timezone(zone)
-        if keep_date and template is not None and not template.is_date():
-            stamp.set_year(template.get_year())
-            stamp.set_month(template.get_month())
-            stamp.set_day(template.get_day())
-        return stamp
-
-    existing.set_summary(title or "(No title)")
-    if hasattr(existing, "set_location"):
-        existing.set_location(location or "")
-    if all_day:
-        def to_date(dt):
-            stamp = modules.ICalGLib.Time.new_from_string(dt.strftime("%Y%m%d"))
-            if stamp is not None and hasattr(stamp, "set_is_date"):
-                stamp.set_is_date(1)
-            return stamp
-
-        existing.set_dtstart(to_date(start))
-        existing.set_dtend(to_date(end))
-    else:
-        existing.set_dtstart(to_ical(start, old_start))
-        existing.set_dtend(to_ical(end, old_end))
-    ok = client.modify_object_sync(existing, mod, modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE, None)
-    if not ok:
-        raise ValueError("EDS modify_object_sync returned false.")
     calendar = source_calendar(source, registry, modules)
     calendar["readonly"] = False
-    component = modules.ECal.Component.new_from_icalcomponent(existing.clone())
-    event = component_event(component, calendar, modules, client)
-    if instance_edit:
-        event["rid"] = rid
-        event["id"] = ":".join(part for part in [calendar["id"], uid, rid] if part)
-    merge_cache_event(event, series=not instance_edit)
-    return {"ok": True, "provider": "evolution-data-server", "calendar": calendar, "event": event, "uid": uid, "rid": rid}
+    result = {"ok": True, "provider": "evolution-data-server", "calendar": calendar, "uid": uid, "rid": rid}
+    if scope == "this":
+        write_event(modules, client, event, modules.ECal.ObjModType.THIS)
+    else:
+        write_series(modules, client, uid, (master, overrides), (event, changed))
+    component = modules.ECal.Component.new_from_icalcomponent(ical_component(modules, event))
+    result["event"] = shown = component_event(component, calendar, modules, client)
+    if scope == "this":
+        shown["rid"] = rid
+        shown["recurring"] = True
+        shown["id"] = ":".join(part for part in [calendar["id"], uid, rid] if part)
+        merge_cache_event(shown)
+        return result
+    result["events"] = series_events(modules, client, calendar, event, changed, start, end)
+    if result["events"]:
+        merge_cache_created_series(result["events"], shown)
+    else:
+        merge_cache_event(shown, series=True)
+    return result
 
 
-def eds_delete_event(calendar_id: str, uid: str, rid: str = "") -> dict:
+def eds_copy_event(calendar_id: str, event: VEvent, overrides: list[VEvent], origin, start: datetime, end: datetime, request_id: str = "", retry: bool = False) -> dict:
+    """Create a complete copy of a stored event in another calendar."""
     modules, registry, source, client = eds_client_for_calendar(calendar_id)
     if client.is_readonly():
         raise ValueError(f"Calendar is read-only: {source.get_display_name()}")
+    uid = f"omarchy-calendar-{request_id or uuid4()}"
+    if not overrides:
+        event.drop("RECURRENCE-ID")
+    for item in (event, *overrides):
+        item.fields = [field for field in item.fields if not field[0].startswith("X-EVOLUTION-CALDAV-")]
+        item.put("UID", uid)
+    if event.get("RRULE"):
+        event.put("RRULE", event.get("RRULE"))
+    copy_timezones(modules, origin, client, [event, *overrides])
+
+    existing = previous_create(modules, client, uid) if retry and request_id else None
+    if existing is None:
+        ok, _uid = client.create_object_sync(ical_component(modules, event), modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE, None)
+        if not ok:
+            raise ValueError("EDS create_object_sync returned false.")
+    else:
+        saved, clock = VEvent(existing.as_ical_string()), IcalClock(modules, client)
+        same = all(clock.same(one, two) for one, two in zip(saved.span(), event.span()))
+        same = same and all(saved.words(name) == event.words(name) for name in ("SUMMARY", "LOCATION", "DESCRIPTION"))
+        if not same or normalize_rrule(saved.get("RRULE")) != normalize_rrule(event.get("RRULE")):
+            raise ValueError("This draft was already saved with different details. Sync and edit the saved event.")
+    try:
+        for item in overrides:
+            write_event(modules, client, item, modules.ECal.ObjModType.THIS)
+    except Exception:
+        # The original is still in place, so do not leave half a series behind.
+        client.remove_object_sync(uid, None, modules.ECal.ObjModType.ALL, modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE, None)
+        raise
+    calendar = source_calendar(source, registry, modules)
+    calendar["readonly"] = False
+    component = modules.ECal.Component.new_from_icalcomponent(ical_component(modules, event))
+    shown = component_event(component, calendar, modules, client)
+    events = series_events(modules, client, calendar, event, overrides, start, end) or [shown]
+    merge_cache_created_series(events, shown)
+    return {"ok": True, "provider": "evolution-data-server", "calendar": calendar, "event": shown, "events": events, "uid": uid}
+
+
+def copy_timezones(modules: EdsModules, origin, client, items: list[VEvent]) -> None:
+    for tzid in {ical_param(params, "TZID") for item in items for _name, params, _value in item.fields} - {""}:
+        if resolve_ical_timezone(modules, tzid) is None and (zone := resolve_ical_timezone(modules, tzid, origin)) is not None:
+            client.add_timezone_sync(zone, None)
+
+
+def eds_delete_event(calendar_id: str, uid: str, rid: str = "", scope: str = "") -> dict:
+    scope = event_scope(scope, rid)
+    if scope == "all":
+        rid = ""
+    modules, registry, source, client = eds_client_for_calendar(calendar_id)
+    if client.is_readonly():
+        raise ValueError(f"Calendar is read-only: {source.get_display_name()}")
+    if scope != "all":
+        settle_remote_event(modules, registry, source, client, uid)
+    if scope == "single":
+        ok, existing = client.get_object_sync(uid, None, None)
+        if not ok or existing is None:
+            raise ValueError(f"Event not found: {uid}")
+        require_single_event(existing)
     mod = modules.ECal.ObjModType.THIS if rid else modules.ECal.ObjModType.ALL
     ok = client.remove_object_sync(uid, rid or None, mod, modules.ECal.OperationFlags.DISABLE_ITIP_MESSAGE, None)
     if not ok:
@@ -1571,7 +2222,8 @@ def eds_setup_webcal(payload: dict) -> dict:
     if source is None:
         raise ValueError("Failed to save the iCalendar subscription.")
     try:
-        modules.ECal.Client.connect_sync(source, modules.ECal.ClientSourceType.EVENTS, 10, None)
+        # Evolution never reports a subscription as connected, so do not wait for it.
+        connect_calendar(modules, source, 0)
     except Exception:
         discard_committed_source(registry, source.get_uid())
         raise
@@ -1604,6 +2256,17 @@ def multiget_report_body(hrefs: list[str]) -> bytes:
   <d:prop><d:getetag/><c:calendar-data/></d:prop>
   {href_xml}
 </c:calendar-multiget>
+""".encode()
+
+
+def uid_report_body(uid: str) -> bytes:
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop><d:getetag/><c:calendar-data/></d:prop>
+  <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">
+    <c:prop-filter name="UID"><c:text-match collation="i;octet">{xml_escape(uid)}</c:text-match></c:prop-filter>
+  </c:comp-filter></c:comp-filter></c:filter>
+</c:calendar-query>
 """.encode()
 
 
@@ -1907,12 +2570,36 @@ def ecal_components_from_ics(ics_text: str, modules: EdsModules, component_limit
     return components
 
 
+class FeedZones:
+    """Resolve the time zones calendar data defines itself, before asking Evolution."""
+
+    def __init__(self, ics_text: str, client, modules: EdsModules):
+        self.ics_text, self.client, self.modules, self.zones = ics_text, client, modules, None
+
+    def __getattr__(self, name: str):
+        return getattr(self.client, name)
+
+    def get_timezone_sync(self, tzid: str, cancellable=None):
+        if self.zones is None:
+            self.zones = {}
+            for block in re.findall(r"^BEGIN:VTIMEZONE\r?\n.*?^END:VTIMEZONE", self.ics_text, re.MULTILINE | re.DOTALL | re.IGNORECASE):
+                component = self.modules.ICalGLib.Component.new_from_string(block + "\r\n")
+                zone = self.modules.ICalGLib.Timezone.new()
+                if component is not None and zone.set_component(component):
+                    self.zones[str(zone.get_tzid() or "")] = zone
+        if tzid in self.zones:
+            return True, self.zones[tzid]
+        return self.client.get_timezone_sync(tzid, cancellable) if self.client is not None else (False, None)
+
+
 def events_from_ics(ics_text: str, calendar: dict, client, modules: EdsModules, window_start: datetime, window_end: datetime, event_limit: int = MAX_EVENTS, deadline: float | None = None) -> tuple[list, bool]:
     if event_limit < 0 or (deadline is not None and time.monotonic() >= deadline):
         return [], False
     components = ecal_components_from_ics(ics_text, modules, max(1, event_limit + 1))
     if not components:
         return [], False
+    if "BEGIN:VTIMEZONE" in ics_text.upper():
+        client = FeedZones(ics_text, client, modules)
     masters = [component for component in components if not str(component.get_recurid_as_string() or "")]
     exceptions = [component for component in components if str(component.get_recurid_as_string() or "")]
     events: list = []
@@ -2239,7 +2926,8 @@ def ingest_changed_items(changed: list, calendar: dict, client, modules: EdsModu
 
 
 def sync_state_map(cache: dict | None) -> dict:
-    state = (cache or {}).get("syncState") or {}
+    # Callers store into this, so an empty map must be the cached one, not a copy.
+    state = (cache or {}).get("syncState")
     return state if isinstance(state, dict) else {}
 
 
@@ -2405,7 +3093,7 @@ def apply_collection_report(href: str, username: str, password: str, token: str,
             return incomplete("resource-fetch", failed=fetch_failures[:8])
         if hydrated and parse_client is None and source is not None:
             try:
-                parse_client = modules.ECal.Client.connect_sync(source, modules.ECal.ClientSourceType.EVENTS, 10, None)
+                parse_client = connect_calendar(modules, source, 10)
             except Exception:
                 parse_client = None
         replaced = removed + [str(item.get("uid") or "") for item in hydrated if item.get("uid")]
@@ -2529,11 +3217,13 @@ def caldav_sync_calendar(source, registry, modules: EdsModules, calendar: dict, 
 
 def eds_pull_calendar_events(client, calendar: dict, window_start: datetime, window_end: datetime, modules: EdsModules, events: list, event_limit: int = MAX_EVENTS, deadline: float | None = None) -> bool:
     def pull() -> bool:
-        query = eds_range_query(window_start, window_end)
+        # A local calendar can forget a changed occurrence in its time index.
+        query = f"(or {eds_range_query(window_start, window_end)} (has-recurrences?))"
         ok, components = client.get_object_list_as_comps_sync(query, None)
         if not ok or (deadline is not None and time.monotonic() >= deadline):
             return False
-        for component in components or []:
+        # A changed occurrence replaces the one its series generates, so it goes last.
+        for component in sorted(components or [], key=lambda item: bool(item.get_recurid_as_string())):
             if not append_component_events(client, component, calendar, window_start, window_end, events, modules, event_limit, deadline):
                 return False
         return deadline is None or time.monotonic() < deadline
@@ -2578,7 +3268,7 @@ def eds_snapshot(start: datetime, end: datetime, include_events: bool = True, if
     cache = json.loads(json.dumps(original_cache))
     start_rev = cache_rev(cache)
     start_state = json.loads(json.dumps(sync_state_map(cache)))
-    invalidate_out_of_range_sync_state(cache, start, end)
+    invalidate_sync_state(cache, start, end)
     calendar_modes: dict[str, str] = {}
     remote_touches: dict[str, list] = {}
     sync_log("snapshot-start", ifChanged=if_changed, includeEvents=include_events, rev=start_rev)
@@ -2623,16 +3313,11 @@ def eds_snapshot(start: datetime, end: datetime, include_events: bool = True, if
                     sync_log("sync-calendar-error", calendarId=calendar.get("id"), error=str(error)[:200], ifChanged=if_changed)
                     mode, synced, remote_uids = (("unchanged", [], []) if cached_for_cal else ("eds", [], []))
             elif direct_webcal:
-                remaining = calendar_deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Calendar synchronization timed out.")
-                with enforce_http_deadline(remaining):
-                    client = modules.ECal.Client.connect_sync(source, modules.ECal.ClientSourceType.EVENTS, max(1, min(10, int(remaining))), None)
                 mode, synced, remote_uids = webcal_sync_calendar(
                     source,
                     modules,
                     calendar,
-                    client,
+                    None,
                     cache,
                     window_start,
                     window_end,
@@ -2662,8 +3347,10 @@ def eds_snapshot(start: datetime, end: datetime, include_events: bool = True, if
             remaining = calendar_deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Calendar synchronization timed out.")
+            was_open = source.get_connection_status() == modules.EDataServer.SourceConnectionStatus.CONNECTED
             with enforce_http_deadline(remaining):
-                client = modules.ECal.Client.connect_sync(source, modules.ECal.ClientSourceType.EVENTS, max(1, min(10, int(remaining))), None)
+                # Evolution never reports a subscription as connected.
+                client = connect_calendar(modules, source, 0 if source_kind == "webcal" else min(10, remaining))
             if time.monotonic() >= calendar_deadline:
                 raise TimeoutError("Calendar synchronization timed out.")
             calendar["readonly"] = True if source_kind == "webcal" else (False if is_omarchy_source_uid(source.get_uid()) else bool(client.is_readonly()))
@@ -2676,7 +3363,10 @@ def eds_snapshot(start: datetime, end: datetime, include_events: bool = True, if
                     if remaining <= 0:
                         raise TimeoutError("Calendar synchronization timed out.")
                     with enforce_http_deadline(remaining):
-                        client.refresh_sync(None)
+                        if pending_state is not None or not was_open:
+                            wait_for_refresh(client, min(8, remaining))
+                        else:
+                            client.refresh_sync(None)
                     if time.monotonic() >= calendar_deadline:
                         raise TimeoutError("Calendar synchronization timed out.")
                     sync_log("sync-eds-refresh", calendarId=calendar["id"])
@@ -2725,6 +3415,7 @@ def eds_snapshot(start: datetime, end: datetime, include_events: bool = True, if
         "cached": False,
         "range": {"start": iso(window_start), "end": iso(window_end)},
         "syncState": sync_state_map(cache),
+        "eventFormat": EVENT_FORMAT,
     }
     if errors:
         payload["warnings"] = errors
@@ -2807,8 +3498,8 @@ def cache_covers_range(cache: dict | None, start: datetime, end: datetime) -> bo
     return cached_start is not None and cached_end is not None and cached_start <= start and cached_end >= end
 
 
-def invalidate_out_of_range_sync_state(cache: dict, start: datetime, end: datetime) -> bool:
-    if cache_covers_range(cache, start, end):
+def invalidate_sync_state(cache: dict, start: datetime, end: datetime) -> bool:
+    if cache_covers_range(cache, start, end) and cache.get("eventFormat") == EVENT_FORMAT:
         return False
     for current in sync_state_map(cache).values():
         if isinstance(current, dict):
@@ -2887,6 +3578,9 @@ def sync_log(message: str, **fields) -> None:
         path = cache_dir() / "sync.log"
         line = {"at": iso(datetime.now(UTC)), "message": message}
         line.update(fields)
+        if path.exists() and path.stat().st_size > MAX_SYNC_LOG_BYTES:
+            recent = path.read_bytes()[-MAX_SYNC_LOG_BYTES // 2 :].split(b"\n", 1)[-1]
+            atomic_write_text(path, recent.decode("utf-8", "replace"))
         with private_text_file(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, "a") as handle:
             handle.write(json.dumps(line, separators=(",", ":")) + "\n")
     except Exception:
@@ -3328,6 +4022,8 @@ def write_cache_locked(payload: dict, bump: bool, disk: dict | None) -> dict | N
         "rev": rev,
         "localTouches": local_touch_map(candidate),
     }
+    if candidate.get("eventFormat"):
+        data["eventFormat"] = candidate["eventFormat"]
     raw = json.dumps(data, separators=(",", ":"))
     if len(raw.encode("utf-8")) > MAX_CACHE_BYTES:
         sync_log("cache-write-rejected", calendars=len(calendars), events=len(events), reason="byte-limit")
@@ -3451,7 +4147,9 @@ def merge_cache_event(event: dict, series: bool = False) -> None:
                 if existing.get("uid") == local_event.get("uid") and existing.get("calendarId") == local_event.get("calendarId"):
                     found = True
                     next_event = dict(existing)
-                    for key in ("title", "location", "description", "calendarName", "calendarColor"):
+                    if local_event.get("recurring") or existing.get("rid"):
+                        next_event["recurring"] = True
+                    for key in ("title", "location", "description", "meetingUrl", "meetingProvider", "calendarName", "calendarColor"):
                         if key in local_event:
                             next_event[key] = local_event[key]
                     if existing.get("id") == local_event.get("id") or not existing.get("rid"):
@@ -3476,6 +4174,10 @@ def merge_cache_created_series(events: list, event: dict) -> None:
         return
 
     def merge(cache):
+        href_uid = next((item["hrefUid"] for item in cache.get("events") or [] if item.get("uid") == event["uid"] and item.get("calendarId") == event["calendarId"] and item.get("hrefUid")), "")
+        if href_uid:
+            for item in (event, *events):
+                item.setdefault("hrefUid", href_uid)
         note_event_touch(cache, event, "create", "series")
         cache["events"] = [
             existing
@@ -3656,6 +4358,29 @@ def remove_cache_event(event_id: str) -> None:
     mutate_cache(remove)
 
 
+def save_event(args, start: datetime, end: datetime) -> dict:
+    if args.provider not in ("eds", "evolution-data-server"):
+        raise ValueError(f"{args.operation} currently requires the evolution-data-server provider.")
+    if (args.request_id or args.retry_calendar_id) and not re.fullmatch(r"[a-z0-9-]{1,64}", args.request_id):
+        raise ValueError("Invalid save request ID.")
+    location = apply_meeting(args.meeting_kind, args.meeting_url, args.location)
+    updating = args.operation == "update-event"
+    dest = (args.to_calendar_id or args.calendar_id) if updating else args.calendar_id
+    # A changed destination must not turn a lost reply into a second copy.
+    for previous_id in args.retry_calendar_id:
+        if previous_id == dest or (updating and previous_id == args.calendar_id):
+            continue
+        modules, _, _, client = eds_client_for_calendar(previous_id)
+        if previous_create(modules, client, f"omarchy-calendar-{args.request_id}") is not None:
+            raise ValueError("This draft was saved in another calendar. Sync and edit the saved event.")
+    retry = dest in args.retry_calendar_id
+    if updating:
+        return eds_update_event(args.calendar_id, args.uid, args.rid, args.title, start, end, args.all_day,
+                                location, args.description, args.scope, dest, args.request_id, retry)
+    return eds_create_event(dest, args.title, start, end, args.all_day, location, args.description,
+                            normalize_rrule(args.rrule), args.request_id, retry)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Return normalized calendar data as JSON")
     parser.add_argument("operation", choices=["snapshot", "list-calendars", "create-event", "update-event", "delete-event", "setup-caldav", "setup-webcal", "create-local-calendar", "update-calendars", "remove-calendar", "restore-hidden-calendars", "reminders-state", "reminders-save", "ensure-center-anchor", "eds-status"])
@@ -3664,6 +4389,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--to", dest="end", default=iso(datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=31)))
     parser.add_argument("--calendar-id", default="")
     parser.add_argument("--to-calendar-id", default="")
+    parser.add_argument("--request-id", default="")
+    parser.add_argument("--retry-calendar-id", action="append", default=[])
     parser.add_argument("--title", default="")
     parser.add_argument("--location", default="")
     parser.add_argument("--description", default="")
@@ -3696,23 +4423,14 @@ def main(argv: list[str]) -> int:
         if args.operation == "reminders-save":
             raw = read_stdin_limited(MAX_REMINDER_BYTES)
             return emit_json(write_reminders(json.loads(raw or "{}")))
-        if args.operation == "create-event":
-            location = apply_meeting(args.meeting_kind, args.meeting_url, args.location)
-            if args.provider not in ("eds", "evolution-data-server"):
-                raise ValueError("create-event currently requires the evolution-data-server provider.")
-            return emit_json(eds_create_event(args.calendar_id, args.title, start, end, args.all_day, location, args.description, normalize_rrule(args.rrule)))
-        if args.operation == "update-event":
-            location = apply_meeting(args.meeting_kind, args.meeting_url, args.location)
-            dest = args.to_calendar_id or args.calendar_id
-            if args.provider not in ("eds", "evolution-data-server"):
-                raise ValueError("update-event currently requires the evolution-data-server provider.")
-            return emit_json(eds_update_event(args.calendar_id, args.uid, args.rid, args.title, start, end, args.all_day, location, args.description, args.scope, dest))
+        if args.operation in ("create-event", "update-event"):
+            return emit_json(save_event(args, start, end))
         if args.operation == "delete-event":
             if not args.uid:
                 raise ValueError("delete-event requires --uid.")
             if args.provider not in ("eds", "evolution-data-server"):
                 raise ValueError("delete-event currently requires the evolution-data-server provider.")
-            return emit_json(eds_delete_event(args.calendar_id, args.uid, args.rid if args.scope != "all" else ""))
+            return emit_json(eds_delete_event(args.calendar_id, args.uid, args.rid, args.scope))
         if args.operation == "setup-caldav":
             if args.provider not in ("eds", "evolution-data-server"):
                 raise ValueError("setup-caldav currently requires the evolution-data-server provider.")
