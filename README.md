@@ -25,7 +25,7 @@ The plugin needs Evolution Data Server. If it is not installed, the clock opens 
 - iCloud, Nextcloud, Fastmail, and other CalDAV servers
 - Calendars that live only on this computer
 - Join Zoom, Google Meet, or Teams from a link on the event
-- Optional desktop reminder 5–30 minutes before timed events
+- Optional desktop reminder 5–30 minutes before timed events, including ones added on your phone while the panel is closed
 
 Month view shows up to four events per day. Long titles can use a second line when there's room. Hover over **+N** for the next five events, or click it to browse the whole day's agenda starting at the first hidden event. Choose **Open day** or double-click a date for Day view.
 
@@ -39,7 +39,7 @@ Type a time such as **2:15 PM** or **14:15**. The up and down arrows adjust it b
 
 Open **Location**, **Meeting link** or **Repeat** as needed. Closing a section keeps its values. **Repeat → Custom** lets you choose an interval and an ending. Check the first few dates before saving.
 
-For recurring events, choose **Edit** and then **This occurrence** or **Entire series**. If the calendar cannot identify the occurrence, sync before trying to change it individually. **More** holds the delete actions. Each asks for confirmation.
+For recurring events, choose **Edit** and then **This occurrence** or **Entire series**. If the calendar cannot identify the occurrence, sync before trying to change it individually. Changing the time of an entire series keeps deleted dates deleted and leaves dates you moved where they are. **More** holds the delete actions. Each asks for confirmation.
 
 <p align="center">
   <img src="screenshots/week.png" alt="Week view" width="480">
@@ -90,7 +90,7 @@ Paste a Zoom, Meet, or Teams URL on the event (`meet.google.com/…` is fine). *
 
 ## Reminders
 
-In **Settings**, choose **Remind me** to turn reminders off or set them for 5, 10, 15 or 30 minutes before timed events. Click a meeting notification to join. Expand **Visible hours** to set separate week and day ranges. Events outside them appear as **earlier** and **later** counts; choose one to list them. Choose **Save changes** to apply your preferences.
+In **Settings**, choose **Remind me** to turn reminders off or set them for 5, 10, 15 or 30 minutes before timed events. Click a meeting notification to join. Cancelled events are crossed out and never remind you. Expand **Visible hours** to set separate week and day ranges. Events outside them appear as **earlier** and **later** counts; choose one to list them. Choose **Save changes** to apply your preferences.
 
 <p align="center">
   <img src="screenshots/settings.png" alt="Settings" width="800">

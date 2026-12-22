@@ -46,6 +46,7 @@ Item {
   property var pendingNotices: []
   property bool remindersReady: false
   property int edsLoadTries: 0
+  property int backgroundSyncMs: 5 * 60 * 1000
   readonly property int maxHelperBytes: 8 * 1024 * 1024
   readonly property int maxHelperErrorBytes: 64 * 1024
 
@@ -337,6 +338,9 @@ Item {
         root.mergeEvents(payload.events.length ? payload.events : [payload.event])
       } else if (moved) {
         root.replaceEvent(original.id, payload.event)
+      } else if (payload.events.length && original) {
+        root.removeEventsByUid(original.uid, original.calendarId)
+        root.mergeEvents(payload.events)
       } else if (payload.event && root.pendingUpdateScope === "all") {
         root.applySeriesFields(payload.event)
       } else if (payload.event) {
@@ -811,14 +815,7 @@ Item {
     if (notifyProc.running || pendingNotices.length === 0) return
     var event = pendingNotices[0]
     pendingNotices = pendingNotices.slice(1)
-    var meeting = Model.eventMeeting(event)
-    var command = ["omarchy-notification-send", "--app-name", "CalDav Calendar", "-u", "normal", "-g", "󰃭"]
-    var url = meeting && meeting.url ? String(meeting.url) : ""
-    if (/^https?:\/\//i.test(url)) command.push("--exec", "xdg-open '" + url.replace(/'/g, "") + "'")
-    command.push(String(event.title || "(No title)"))
-    var body = Model.reminderBody(event, reminderTimeFormat)
-    if (body) command.push(body)
-    notifyProc.command = command
+    notifyProc.command = Model.reminderCommand(event, reminderTimeFormat, Model.eventMeeting(event).url)
     notifyProc.running = true
   }
 
@@ -1093,6 +1090,15 @@ Item {
     running: true
     repeat: true
     onTriggered: root.checkReminders()
+  }
+
+  // The panel syncs more often, but only while it is open. Without this, events
+  // added or moved on another device would never reach the reminders.
+  Timer {
+    interval: root.backgroundSyncMs
+    running: true
+    repeat: true
+    onTriggered: root.pollRemote()
   }
 
   Component.onCompleted: {

@@ -70,6 +70,10 @@ case "$1" in
       echo '{"ok":true}'
     fi
     ;;
+  snapshot)
+    [[ "$*" != *"--if-changed"* ]] || echo sync >> background.calls
+    exit 1
+    ;;
   *) exit 1 ;;
 esac
 HELPER
@@ -90,4 +94,5 @@ grep -q -- '--calendar-id omarchy-calendar-local-1$' "$dir/helper/remove-calenda
 grep -q -- '--from 2026-12-16 --to 2026-12-19 --location Studio --description  --meeting-url  --meeting-kind none --all-day$' "$dir/helper/ranges"
 grep -q -- '--from 2026-12-18 --to 2026-12-21 .*--rrule FREQ=WEEKLY;BYDAY=FR;COUNT=120 .*--all-day$' "$dir/helper/ranges"
 [[ $(wc -l < "$dir/helper/ranges") == 2 ]]
+[[ $(wc -l < "$dir/helper/background.calls") -ge 2 ]]
 echo "ok - panel navigation, drafts, schedule and recurrence, event actions, agenda, settings, confirmed removals and a stable layout"

@@ -90,3 +90,5 @@ assert registry.ref_source(uid) is None, "rollback left the source behind"
 PY
 
 echo "ok - EDS commit returns a registry-backed source"
+
+python3 "$ROOT/test/eds-series-test.py"

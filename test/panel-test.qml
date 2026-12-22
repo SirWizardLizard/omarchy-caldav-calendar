@@ -646,7 +646,67 @@ ShellRoot {
           test.checkPlaced("day")
           panel.selectedKey = test.key
           panel.setView("month")
-          if (test.step === 68) break
+          break
+        case 81:
+          test.loadDay([{id: "work", name: "Work"}, {id: "home", name: "Home"}], [])
+          var trip = Object.assign(test.event("Trip <2027>", "18:00", "19:00"), {location: "Room <A>",
+            end: Model.dateTimeIso("2026-12-18", "10:00")})
+          panel.startEditingEvent(trip, "single")
+          check(panel.title.text === "Trip <2027>" && panel.location.text === "Room <A>", "brackets reach the editor")
+          click(panel.allDayControl)
+          check(panel.createAllDay && panel.createThroughKey === "2026-12-18", "all day keeps every day")
+          click(panel.allDayControl)
+          check(!panel.createAllDay && panel.createEndKey === "2026-12-18" && panel.timing.end === trip.end, "timed again keeps its end")
+          panel.cancelCreatingEvent()
+          panel.startEditingEvent(Object.assign(trip, {end: Model.dateTimeIso("2026-12-17", "00:00")}), "single")
+          click(panel.allDayControl)
+          check(panel.createThroughKey === test.key, "ending at midnight stays on one day")
+          panel.cancelCreatingEvent()
+          break
+        case 82:
+          panel.close()
+          panel.selectedKey = "2027-03-03"
+          panel.viewMonth = 2
+          panel.open()
+          check(panel.selectedKey === panel.todayKey && panel.viewMonth === new Date().getMonth(), "reopen on today")
+          panel.selectedKey = "2027-03-03"
+          panel.startCreatingEvent()
+          panel.title.text = "Unfinished"
+          panel.close()
+          panel.open()
+          check(panel.selectedKey === "2027-03-03" && panel.hasDraft, "reopen beside an unfinished draft")
+          panel.startCreatingEvent()
+          panel.cancelCreatingEvent()
+          break
+        case 83:
+          test.loadDay(backend.calendars, [test.event("On", "09:00", "10:00"),
+            Object.assign(test.event("Off", "11:00", "12:00"), {status: "cancelled"})])
+          panel.viewYear = 2026
+          panel.viewMonth = 11
+          break
+        case 84:
+        case 85:
+          var struck = title => find(panel, n => n.text === title && n.font && n.textFormat !== undefined).font.strikeout
+          check(struck("Off") && !struck("On"), "cancelled events are crossed out")
+          panel.setView("day")
+          break
+        case 86:
+          // A new series time gives every occurrence a new ID. None of the old ones may stay.
+          backend.cachedEvents = Model.normalizeEvents([1, 2].map(n => Object.assign(test.event("Class", "09:00", "10:00"),
+            {id: "old" + n, rid: "old" + n})).concat(test.event("On", "09:00", "10:00")))
+          backend.pendingUpdateOriginal = backend.cachedEvents[0]
+          backend.pendingUpdateScope = "all"
+          backend.finishUpdate(JSON.stringify({ok: true, event: test.event("Class", "17:00", "18:00"),
+            events: [1, 2].map(n => Object.assign(test.event("Class", "17:00", "18:00"), {id: "new" + n, rid: "new" + n}))}), 0)
+          check(backend.cachedEvents.map(e => e.id).sort().join() === "On,new1,new2", "replace a series")
+          panel.close()
+          backend.status = "ready"
+          backend.backgroundSyncMs = 100
+          break
+        case 87:
+        case 88:
+          break // the script checks that the closed panel still syncs
+        case 89:
           console.log("panel workflows passed")
           Qt.quit()
         }

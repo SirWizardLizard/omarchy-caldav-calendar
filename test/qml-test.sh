@@ -147,3 +147,26 @@ if "visible: eventMenu.editable" not in panel or "!root.eventIsReadonly(entry)" 
     raise SystemExit("not ok - read-only event edit/remove actions are still visible")
 print("ok - read-only subscriptions expose no calendar mutations")
 PY
+
+python3 - "$ROOT/Panel.qml" <<'PY'
+import re
+import sys
+
+# Event text keeps its brackets, so nothing may render it as markup.
+lines = open(sys.argv[1]).read().split("\n")
+checked = 0
+for number, line in enumerate(lines, 1):
+    match = re.match(r"( *)(?:component \w+: )?(?:Text|FieldLabel|TextEdit) \{", line)
+    if not match or line.rstrip().endswith("}"):
+        continue
+    end = next(i for i, other in enumerate(lines[number:], number) if other.startswith(match[1] + "}"))
+    block = "\n".join(lines[number:end])
+    if not re.search(r"text: .*\.(?:title|location|room|description|event)\b", block) or "settingsSection.title" in block:
+        continue
+    if "PlainText" not in block:
+        raise SystemExit(f"not ok - Panel.qml:{number} shows event text without Text.PlainText")
+    checked += 1
+if checked < 5:
+    raise SystemExit("not ok - found too few event texts to check")
+print("ok - event text is never rendered as markup")
+PY

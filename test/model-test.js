@@ -29,8 +29,11 @@ assert.equal(events[0].id, '2')
 assert.equal(events[0].uid, '2')
 assert.equal(events[0].calendarId, 'work')
 assert.equal(events[0].title, 'Later')
-assert.equal(model.plainDisplay('<img src="https://evil.test/x">Alert'), 'Alert')
-assert.equal(model.normalizeEvents([{ id: 'x', title: '<b>Hi</b>', start: '2026-08-20T09:00:00Z' }])[0].title, 'Hi')
+// Brackets are the user's own text. Views draw it as plain text, and the editor
+// saves it back, so nothing may be removed or cut short.
+assert.equal(model.plainDisplay('<img src="https://evil.test/x">Alert\u0007'), '<img src="https://evil.test/x">Alert')
+const written = model.normalizedEvent({ id: 'x', title: 'Review <draft> notes', location: 'Room <A>' + '-'.repeat(900), description: '<p>' + 'n'.repeat(5000), start: '2026-08-20T09:00:00Z' })
+assert.deepEqual([written.title, written.location.length, written.description.length], ['Review <draft> notes', 908, 5003])
 
 const grouped = model.eventsByDay(events)
 assert.equal(grouped['2026-08-20'].length, 2)
@@ -108,7 +111,7 @@ assert.equal(busyDay(10, 0).extra, 10)
 assert.equal(model.monthOverflowText(busyDay(10), busyEvents, '12h'), '1 PM  Meeting 3\n2 PM  Meeting 4\n3 PM  Meeting 5\n4 PM  Meeting 6\n5 PM  Meeting 7\n…')
 assert.equal(model.monthOverflowText(compactDay, busyEvents, '24h').split('\n')[0], '12:00  Meeting 2')
 const markup = { [busyKey]: [{ title: '<img src="https://evil.test/x">Lunch\nmeeting', allDay: true }] }
-assert.equal(model.monthOverflowText(busyDay(1, 0), markup, '24h'), 'All day  Lunch meeting')
+assert.equal(model.monthOverflowText(busyDay(1, 0), markup, '24h'), 'All day  <img src="https://evil.test/x">Lunch meeting')
 
 const response = model.parseHelperResponse(JSON.stringify({ ok: true, provider: 'mock', calendars: [], events }))
 assert.equal(response.ok, true)
@@ -319,7 +322,7 @@ assert.equal(model.summarizeRecurrence(daily), 'Every 2 days, 5 times')
 const monthLast = model.parseRRule('FREQ=MONTHLY;BYDAY=FR;BYSETPOS=-1;UNTIL=20261218T235959Z', '2026-08-21')
 assert.equal(monthLast.monthlyMode, 'byday')
 assert.equal(monthLast.bysetpos, -1)
-assert.equal(model.serializeRecurrence(monthLast), 'FREQ=MONTHLY;BYDAY=FR;BYSETPOS=-1;UNTIL=20261218T235959Z')
+assert.equal(model.serializeRecurrence(monthLast), 'FREQ=MONTHLY;BYDAY=FR;BYSETPOS=-1;UNTIL=20261218')
 assert.match(model.summarizeRecurrence(monthLast), /last Friday/)
 
 const yearly = model.defaultRecurrence('2026-08-21')
@@ -397,6 +400,13 @@ assert.equal(model.reminderDue({ ...meeting, allDay: true }, 10, Date.parse('202
 assert.equal(model.dueReminders([meeting], 10, {}, Date.parse('2026-08-21T15:00:00Z')).length, 1)
 assert.equal(model.dueReminders([meeting], 10, { [model.reminderKey(meeting, 10)]: true }, Date.parse('2026-08-21T15:00:00Z')).length, 0)
 assert.ok(model.reminderBody(meeting, '12h').indexOf('Join Zoom') >= 0)
+assert.equal(model.reminderDue({ ...meeting, status: 'cancelled' }, 10, Date.parse('2026-08-21T15:00:00Z')), false)
+assert.deepEqual([model.eventIsCancelled({ status: 'CANCELLED' }), model.eventIsCancelled({ status: 'confirmed' }), model.eventIsCancelled(null)], [true, false, false])
+// omarchy-notification-send takes the text first and the command last, as separate words.
+const notice = model.reminderCommand(meeting, '12h', meeting.meetingUrl)
+assert.deepEqual(notice.slice(7, 8).concat(notice.slice(9)), ['Standup', '--exec', 'xdg-open', 'https://zoom.us/j/1'])
+assert.equal(model.reminderCommand({ ...meeting, title: '-p' }, '12h', '').indexOf('-p'), -1)
+assert.equal(model.reminderCommand({ ...meeting, meetingUrl: '' }, '12h', '').indexOf('--exec'), -1)
 const pruned = model.pruneFiredKeys({ 'old|2026-08-01T00:00:00Z|10': true, [model.reminderKey(meeting, 10)]: true }, Date.parse('2026-08-21T15:00:00Z'))
 assert.equal(pruned['old|2026-08-01T00:00:00Z|10'], undefined)
 assert.equal(pruned[model.reminderKey(meeting, 10)], true)
@@ -446,6 +456,14 @@ const edgeTimed = model.eventsInRange([
   { id: 'beforeStart', start: localIso('2026-07-26', '22:00'), end: localIso('2026-07-26', '23:00') }
 ], mondayMonthRange.start, mondayMonthRange.end).map(event => event.id).sort()
 assert.deepEqual(edgeTimed, ['lateLast', 'spillIn'])
+
+// Events without a length or an end still belong to their day.
+const midnight = localIso('2026-08-20', '00:00')
+const shortDay = model.dayRange('2026-08-20')
+const without = [{ id: 'instant', start: midnight, end: midnight }, { id: 'open', start: '2026-08-20', end: '2026-08-20', allDay: true }]
+assert.deepEqual(model.eventsInRange(without, shortDay.start, shortDay.end).map(event => event.id), ['instant', 'open'])
+for (const other of ['2026-08-19', '2026-08-21'])
+  assert.equal(model.eventsInRange(without, model.dayRange(other).start, model.dayRange(other).end).length, 0)
 
 const spillDay = model.monthGrid(2026, 7, 1, '', model.eventsByDay([
   { id: 'spillIn', start: localIso('2026-07-26', '23:00'), end: localIso('2026-07-27', '00:30') }

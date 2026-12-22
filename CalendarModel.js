@@ -1,3 +1,6 @@
+// Saving writes these fields back, so this only guards against runaway data.
+var MAX_TEXT = 32000
+
 function pad2(value) {
   return String(value).padStart(2, '0')
 }
@@ -96,7 +99,7 @@ function reminderKey(event, minutes) {
 }
 
 function reminderDue(event, minutes, nowMs) {
-  if (!event || event.allDay === true) return false
+  if (!event || event.allDay === true || eventIsCancelled(event)) return false
   var lead = normalizedReminderMinutes(minutes)
   if (lead <= 0) return false
   var start = Date.parse(String(event.start || ''))
@@ -130,6 +133,18 @@ function reminderBody(event, format) {
   return lines.join('\n')
 }
 
+// The link goes last and as separate words, or the notification is refused.
+function reminderCommand(event, format, url) {
+  var title = String(event && event.title || '(No title)')
+  // A title such as "-p" would otherwise be read as an option.
+  if (title.charAt(0) === '-') title = ' ' + title
+  var command = ['omarchy-notification-send', '--app-name', 'CalDav Calendar', '-u', 'normal', '-g', '󰃭', title]
+  var body = reminderBody(event, format)
+  if (body) command.push(body)
+  if (/^https?:\/\//i.test(url || '')) command.push('--exec', 'xdg-open', String(url))
+  return command
+}
+
 function pruneFiredKeys(fired, nowMs) {
   var now = nowMs === undefined ? Date.now() : nowMs
   var next = {}
@@ -141,10 +156,11 @@ function pruneFiredKeys(fired, nowMs) {
   return next
 }
 
+// Every view renders this as plain text, so brackets are safe to show, and the
+// editor must see them or saving would remove them from the event.
 function plainDisplay(value, maxLen) {
   var text = String(value == null ? '' : value)
   text = text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
-  text = text.replace(/<[^>]*>/g, '')
   var limit = maxLen || 400
   if (text.length > limit) text = text.slice(0, limit)
   return text
@@ -163,9 +179,9 @@ function normalizedEvent(raw) {
     calendarId: String(event.calendarId || event.calendar_uid || ''),
     calendarName: plainDisplay(event.calendarName || event.calendar || 'Calendar', 120),
     calendarColor: String(event.calendarColor || event.color || ''),
-    title: plainDisplay(event.title || event.summary || '(No title)', 400) || '(No title)',
-    location: plainDisplay(event.location, 400),
-    description: plainDisplay(event.description, 2000),
+    title: plainDisplay(event.title || event.summary || '(No title)', MAX_TEXT) || '(No title)',
+    location: plainDisplay(event.location, MAX_TEXT),
+    description: plainDisplay(event.description, MAX_TEXT),
     start: start,
     end: end,
     allDay: event.allDay === true,
@@ -175,6 +191,10 @@ function normalizedEvent(raw) {
     provider: String(event.provider || ''),
     source: String(event.source || '')
   }
+}
+
+function eventIsCancelled(event) {
+  return String(event && event.status || '').toLowerCase() === 'cancelled'
 }
 
 function normalizeEvents(events) {
@@ -603,7 +623,9 @@ function eventsInRange(events, startIso, endIso) {
     var eventStart = parseInstantMs(event.start)
     var eventEnd = parseInstantMs(event.end)
     if (isNaN(eventStart)) return false
-    if (isNaN(eventEnd)) eventEnd = eventStart
+    if (event.allDay && !(eventEnd > eventStart)) eventEnd = dateFromKey(nextDateKey(event.start), null).getTime()
+    // An event without a length still belongs to the moment it starts.
+    if (isNaN(eventEnd) || eventEnd <= eventStart) return eventStart >= start && eventStart < end
     return eventStart < end && eventEnd > start
   })
 }
@@ -1142,7 +1164,8 @@ function serializeRecurrence(rec) {
   }
   if (rule.end === 'count') parts.push('COUNT=' + rule.count)
   if (rule.end === 'until' && /^\d{4}-\d{2}-\d{2}$/.test(rule.until)) {
-    parts.push('UNTIL=' + rule.until.replace(/-/g, '') + 'T235959Z')
+    // The helper knows the time zone, so it turns this day into an exact end.
+    parts.push('UNTIL=' + rule.until.replace(/-/g, ''))
   }
   return parts.join(';')
 }
@@ -1267,6 +1290,7 @@ if (typeof module !== 'undefined') module.exports = {
   eventCountForDay,
   eventDateKey,
   eventDayKeys,
+  eventIsCancelled,
   eventIsPast,
   eventListTime,
   eventsByDay,
@@ -1309,6 +1333,7 @@ if (typeof module !== 'undefined') module.exports = {
   pruneFiredKeys,
   providerLabel,
   reminderBody,
+  reminderCommand,
   reminderDue,
   reminderKey,
   recurrenceForDate,

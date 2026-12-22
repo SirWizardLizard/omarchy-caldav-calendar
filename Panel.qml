@@ -183,6 +183,9 @@ Panel {
       appliedDefaultView = true
     }
     root.now = new Date()
+    root.today = new Date()
+    // An unfinished draft stays beside the day it was started on.
+    if (!root.draftChanged) root.showToday()
     if (calendarService) calendarService.setReminderMinutes(root.reminderMinutes, root.timeFormat)
     refresh(!!(calendarService && calendarService.status !== "ready"))
     dismissedNotice = ""
@@ -276,10 +279,14 @@ Panel {
     refresh()
   }
 
-  function goToToday() {
+  function showToday() {
     viewYear = today.getFullYear()
     viewMonth = today.getMonth()
     selectedKey = todayKey
+  }
+
+  function goToToday() {
+    showToday()
     refresh()
     timeGridRoot.showRelevantHours()
   }
@@ -578,6 +585,7 @@ Panel {
     var lines = [event.title || "(No title)", root.eventTimeRange(event)]
     var calendarName = root.eventCalendarName(event)
     if (calendarName) lines.push(calendarName)
+    if (Model.eventIsCancelled(event)) lines.splice(1, 0, "Cancelled")
     if (event.location) lines.push(event.location)
     if (event.meetingUrl) lines.push("Join " + Model.meetingProviderLabel(event.meetingProvider))
     return Model.plainDisplay(lines.join("\n"), 600)
@@ -850,6 +858,21 @@ Panel {
       return Model.timingFromInstants(Model.dateTimeIso(firstKey, createStartTime), automaticEnd)
     return Model.eventTiming(firstKey, createStartTime, createEndTime,
       createEndKey ? Model.offsetDateKey(createEndKey, seriesShift) : "")
+  }
+
+  // Keep the days an event covers when it switches between timed and all-day.
+  function toggleAllDay() {
+    if (createAllDay) {
+      createEndKey = createThroughKey > createDateKey ? createThroughKey : ""
+      if (createEndKey) endAdjusted = true
+    } else {
+      var last = createEndKey || createDateKey
+      // An event that ends at midnight does not reach into that day.
+      if (last > createDateKey && createEndTime === "00:00") last = Model.offsetDateKey(last, -1)
+      createThroughKey = last
+    }
+    automaticEnd = ""
+    createAllDay = !createAllDay
   }
 
   function changeStart(value) {
@@ -1559,7 +1582,7 @@ Panel {
               accessibleName: "All day"
               height: Style.spacing.controlHeight
               checked: root.createAllDay
-              onToggled: root.createAllDay = !root.createAllDay
+              onToggled: root.toggleAllDay()
             }
           }
         }
@@ -2101,6 +2124,7 @@ Panel {
                 PopupLabel {
                   text: agendaRow.modelData.title
                   font.bold: true
+                  font.strikeout: Model.eventIsCancelled(agendaRow.modelData)
                   color: root.ink(agendaRow.color)
                   maximumLineCount: 1
                   elide: Text.ElideRight
@@ -2194,7 +2218,13 @@ Panel {
               id: eventInfo
               width: parent.width - Style.space(8)
               spacing: Style.space(6)
-              PopupLabel { text: eventMenu.entry?.title || ""; font.bold: true; font.pixelSize: Style.font.heading }
+              PopupLabel {
+                text: eventMenu.entry?.title || ""
+                font.bold: true
+                font.pixelSize: Style.font.heading
+                font.strikeout: Model.eventIsCancelled(eventMenu.entry)
+              }
+              PopupLabel { visible: Model.eventIsCancelled(eventMenu.entry); text: "Cancelled"; color: Commons.Color.urgent }
               PopupLabel { text: root.eventWhen(eventMenu.entry) }
               PopupLabel { text: eventMenu.room; visible: text !== "" }
               PopupLabel {
@@ -4049,6 +4079,7 @@ Panel {
 
     readonly property color accentColor: root.eventColor(card.event)
     readonly property bool saving: !!(event && event.status === "saving")
+    readonly property bool cancelled: !group && Model.eventIsCancelled(event)
     property var group: null
     readonly property bool showTime: !group && mode === "block" && height >= Style.space(36)
     readonly property bool wrapTitle: !group && mode === "block" && height >= Style.space(54)
@@ -4082,6 +4113,7 @@ Panel {
         width: parent.width
         text: card.group ? card.group.length + " events ›" : (card.event?.title || "")
         textFormat: Text.PlainText
+        font.strikeout: card.cancelled
         color: card.labelColor
         wrapMode: card.wrapTitle ? Text.WordWrap : Text.NoWrap
         maximumLineCount: card.wrapTitle ? 2 : 1
@@ -4135,6 +4167,7 @@ Panel {
       anchors.rightMargin: root.chipRightInset
       text: (card.event && card.event.title) || ""
       textFormat: Text.PlainText
+      font.strikeout: card.cancelled
       color: card.labelColor
       wrapMode: card.wrapChip ? Text.WordWrap : Text.NoWrap
       maximumLineCount: card.wrapChip ? 2 : 1
@@ -4164,6 +4197,7 @@ Panel {
         anchors.verticalCenter: parent.verticalCenter
         text: (card.event && card.event.title) || ""
         textFormat: Text.PlainText
+        font.strikeout: card.cancelled
         color: card.labelColor
         elide: Text.ElideRight
         font.family: root.bar ? root.bar.fontFamily : Style.font.family

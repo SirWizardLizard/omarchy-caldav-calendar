@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import email.message
+import os
 import signal
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -15,6 +17,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "helper" / "omarchy-calendar-helper"
 LIMIT = 32
+# The helper logs failed requests. Keep these out of the user's own log.
+SCRATCH = tempfile.TemporaryDirectory()
+os.environ["OMARCHY_CALENDAR_CACHE"] = SCRATCH.name
 
 
 class Headers(email.message.Message):
